@@ -1,0 +1,6 @@
+{
+  "name": "Werkstatt-Planer",
+  "description": "Offline-fähiges Material-, Reichweiten- und Auftragsbuch mit lokaler Verschlüsselung für Handwerksbetriebe.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

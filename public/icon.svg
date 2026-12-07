@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#111315"/>
+  <rect x="32" y="32" width="448" height="448" rx="88" fill="#1A1D21" stroke="#2A2F36" stroke-width="8"/>
+  <!-- Stylized Keyboard / Klaviatur Motif -->
+  <rect x="96" y="136" width="320" height="240" rx="20" fill="#111315" stroke="#E59A38" stroke-width="10"/>
+  <!-- White keys -->
+  <rect x="116" y="156" width="52" height="200" rx="8" fill="#F4F5F6"/>
+  <rect x="174" y="156" width="52" height="200" rx="8" fill="#F4F5F6"/>
+  <rect x="232" y="156" width="52" height="200" rx="8" fill="#F4F5F6"/>
+  <rect x="290" y="156" width="52" height="200" rx="8" fill="#F4F5F6"/>
+  <rect x="348" y="156" width="48" height="200" rx="8" fill="#F4F5F6"/>
+  <!-- Black sharps -->
+  <rect x="154" y="156" width="34" height="122" rx="6" fill="#1A1D21"/>
+  <rect x="212" y="156" width="34" height="122" rx="6" fill="#1A1D21"/>
+  <rect x="328" y="156" width="34" height="122" rx="6" fill="#1A1D21"/>
+  <!-- Amber craftsman accent bar -->
+  <rect x="116" y="136" width="280" height="14" rx="4" fill="#E59A38"/>
+</svg>
