@@ -6,7 +6,15 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const repoName = process.env.GITHUB_REPOSITORY?.split('/')[1];
+  const basePath =
+    process.env.VITE_BASE_PATH ||
+    (process.env.GITHUB_ACTIONS && repoName && !repoName.endsWith('.github.io')
+      ? `/${repoName}/`
+      : '/');
+
   return {
+    base: basePath,
     plugins: [
       react(),
       tailwindcss(),
@@ -20,7 +28,7 @@ export default defineConfig(() => {
           'pwa-maskable-512x512.png',
         ],
         manifest: {
-          id: '/',
+          id: basePath,
           name: 'Werkstatt-Planer',
           short_name: 'Werkstatt',
           description:
@@ -28,24 +36,24 @@ export default defineConfig(() => {
           theme_color: '#111315',
           background_color: '#111315',
           display: 'standalone',
-          start_url: '/',
-          scope: '/',
+          start_url: basePath,
+          scope: basePath,
           lang: 'de',
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: `${basePath}pwa-192x192.png`,
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: `${basePath}pwa-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: `${basePath}pwa-maskable-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
