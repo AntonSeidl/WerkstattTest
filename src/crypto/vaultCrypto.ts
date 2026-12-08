@@ -1,4 +1,11 @@
-import type { EncryptedBackupEnvelope, WorkshopDatabase } from '../types/domain';
+import { normalizeCountryCode } from '../domain/countries';
+import type {
+  AuftragZahlung,
+  BelegAnhang,
+  BelegEintrag,
+  EncryptedBackupEnvelope,
+  WorkshopDatabase,
+} from '../types/domain';
 
 export const PBKDF2_ITERATIONS = 310_000;
 const VERIFIER_TEXT = 'WERKSTATT_VAULT_VERIFIER_V1';
@@ -110,6 +117,32 @@ export async function verifyKey(
   }
 }
 
+function sanitizeAnhang(raw: unknown): BelegAnhang | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const a = raw as Partial<BelegAnhang>;
+  if (
+    typeof a.name !== 'string' ||
+    typeof a.mimeType !== 'string' ||
+    typeof a.dataUrl !== 'string' ||
+    !a.dataUrl.startsWith('data:')
+  ) {
+    return undefined;
+  }
+  return {
+    name: a.name,
+    mimeType: a.mimeType,
+    sizeBytes:
+      typeof a.sizeBytes === 'number' && Number.isFinite(a.sizeBytes) && a.sizeBytes >= 0
+        ? a.sizeBytes
+        : a.dataUrl.length,
+    dataUrl: a.dataUrl,
+    hochgeladenAm:
+      typeof a.hochgeladenAm === 'string' && a.hochgeladenAm
+        ? a.hochgeladenAm
+        : new Date().toISOString(),
+  };
+}
+
 export function normalizeWorkshopDatabase(db: WorkshopDatabase): WorkshopDatabase {
   const materialien = db.materialien.map((m) => ({
     ...m,
@@ -121,10 +154,116 @@ export function normalizeWorkshopDatabase(db: WorkshopDatabase): WorkshopDatabas
         : 0,
   }));
 
+  const werkstuecke = db.werkstuecke.map((w) => ({
+    ...w,
+    basispreis:
+      typeof w.basispreis === 'number' &&
+      Number.isFinite(w.basispreis) &&
+      w.basispreis >= 0
+        ? w.basispreis
+        : undefined,
+    basispreisJahr:
+      typeof w.basispreisJahr === 'number' &&
+      Number.isInteger(w.basispreisJahr) &&
+      w.basispreisJahr >= 1900 &&
+      w.basispreisJahr <= 2200
+        ? w.basispreisJahr
+        : undefined,
+  }));
+
   const auftraege = db.auftraege.map((a) => ({
     ...a,
     pausen: Array.isArray(a.pausen) ? a.pausen : [],
+    land: normalizeCountryCode(a.land),
+    zahlungen: Array.isArray(a.zahlungen)
+      ? a.zahlungen
+          .filter(
+            (z): z is AuftragZahlung =>
+              Boolean(z) &&
+              typeof z.id === 'string' &&
+              typeof z.datum === 'string' &&
+              z.datum.length > 0 &&
+              typeof z.betrag === 'number' &&
+              Number.isFinite(z.betrag) &&
+              z.betrag > 0
+          )
+          .map((z) => ({
+            id: z.id,
+            datum: z.datum,
+            betrag: z.betrag,
+            art:
+              z.art === 'anzahlung' ||
+              z.art === 'teilzahlung' ||
+              z.art === 'schlusszahlung'
+                ? z.art
+                : 'schlusszahlung',
+            notiz: typeof z.notiz === 'string' && z.notiz.trim() ? z.notiz.trim() : undefined,
+          }))
+      : [],
+    auftragspreis:
+      typeof a.auftragspreis === 'number' &&
+      Number.isFinite(a.auftragspreis) &&
+      a.auftragspreis >= 0
+        ? a.auftragspreis
+        : undefined,
+    materialOverride: Array.isArray(a.materialOverride)
+      ? a.materialOverride
+          .filter(
+            (item) =>
+              item &&
+              typeof item.materialId === 'string' &&
+              item.materialId.length > 0 &&
+              typeof item.menge === 'number' &&
+              Number.isFinite(item.menge) &&
+              item.menge > 0
+          )
+          .map((item) => ({
+            materialId: item.materialId,
+            menge: item.menge,
+          }))
+      : undefined,
   }));
+
+  const lagerbewegungen = db.lagerbewegungen.map((mov) => ({
+    ...mov,
+    belegDatum:
+      typeof mov.belegDatum === 'string' && mov.belegDatum.trim()
+        ? mov.belegDatum.trim()
+        : undefined,
+    belegAnhang: sanitizeAnhang(mov.belegAnhang),
+  }));
+
+  const belege: BelegEintrag[] = Array.isArray(db.belege)
+    ? db.belege
+        .filter(
+          (b): b is BelegEintrag =>
+            Boolean(b) &&
+            typeof b.id === 'string' &&
+            (b.typ === 'ausgabe' || b.typ === 'einnahme') &&
+            typeof b.datum === 'string' &&
+            b.datum.length > 0 &&
+            typeof b.betrag === 'number' &&
+            Number.isFinite(b.betrag) &&
+            b.betrag >= 0
+        )
+        .map((b) => ({
+          ...b,
+          land: normalizeCountryCode(b.land),
+          bezeichnung: typeof b.bezeichnung === 'string' ? b.bezeichnung : '',
+          notiz: typeof b.notiz === 'string' ? b.notiz : '',
+          anhang: sanitizeAnhang(b.anhang),
+        }))
+    : [];
+
+  const rawLimits = db.settings?.kleinunternehmerLimits;
+  const kleinunternehmerLimits: Record<string, number> = {};
+  if (rawLimits && typeof rawLimits === 'object') {
+    for (const [key, val] of Object.entries(rawLimits)) {
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+        kleinunternehmerLimits[normalizeCountryCode(key)] = val;
+      }
+    }
+  }
 
   const settings = {
     ...db.settings,
@@ -134,13 +273,17 @@ export function normalizeWorkshopDatabase(db: WorkshopDatabase): WorkshopDatabas
       db.settings.woechentlicheArbeitsstunden > 0
         ? db.settings.woechentlicheArbeitsstunden
         : 40,
+    kleinunternehmerLimits,
   };
 
   return {
     ...db,
     schemaVersion: 2,
     materialien,
+    werkstuecke,
     auftraege,
+    lagerbewegungen,
+    belege,
     settings,
   };
 }

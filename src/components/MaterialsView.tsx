@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle,
   CheckCircle2,
+  Download,
   Edit3,
   History,
   PackagePlus,
+  Paperclip,
   Plus,
   Trash2,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   adjustMaterialStock,
@@ -18,12 +20,20 @@ import {
   formatCurrencyEur,
   formatGermanDate,
   formatQuarterLabel,
+  getOrderMaterialList,
   getRemainingMaterialNeedForOrder,
+  getTodayIsoDate,
   isOrderActive,
   roundCurrency,
   roundUnitPrice,
 } from '../domain/calculations';
+import {
+  downloadReceiptAttachment,
+  formatFileSize,
+  processReceiptFileLocally,
+} from '../domain/receiptFile';
 import type {
+  BelegAnhang,
   LagerbewegungGrund,
   Material,
   WorkshopDatabase,
@@ -78,6 +88,10 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
   const [bookGesamtpreis, setBookGesamtpreis] = useState('');
   const [bookNotiz, setBookNotiz] = useState('');
   const [bookOrderId, setBookOrderId] = useState('');
+  const [bookBelegDatum, setBookBelegDatum] = useState(getTodayIsoDate());
+  const [bookBelegAnhang, setBookBelegAnhang] = useState<BelegAnhang | undefined>(
+    undefined
+  );
   const [bookError, setBookError] = useState<string | null>(null);
 
   const openBookSheet = (mat: Material) => {
@@ -87,6 +101,8 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
     setBookGesamtpreis('');
     setBookNotiz('');
     setBookOrderId('');
+    setBookBelegDatum(getTodayIsoDate());
+    setBookBelegAnhang(undefined);
     setBookError(null);
   };
 
@@ -129,16 +145,13 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
 
   const matchingOpenOrdersForBookTarget = useMemo(() => {
     if (!bookTarget) return [];
-    const qtyByWs = new Map<string, number>();
-    for (const s of db.stuecklisten) {
-      if (s.materialId === bookTarget.id && s.mengeProWerkstueck > 0) {
-        qtyByWs.set(s.werkstueckId, s.mengeProWerkstueck);
-      }
-    }
     return db.auftraege
       .filter((a) => isOrderActive(a))
       .map((order) => {
-        const needed = qtyByWs.get(order.werkstueckId) ?? 0;
+        const match = getOrderMaterialList(db, order).find(
+          (l) => l.material.id === bookTarget.id
+        );
+        const needed = match?.mengeProWerkstueck ?? 0;
         if (needed <= 0) return null;
         const rem = getRemainingMaterialNeedForOrder(order, bookTarget.id, needed);
         if (rem <= 0) return null;
@@ -152,7 +165,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
       })
       .filter((item): item is NonNullable<typeof item> => item !== null)
       .sort((a, b) => compareQuarters(a.order.geplantesQuartal, b.order.geplantesQuartal));
-  }, [bookTarget, db.auftraege, db.stuecklisten, customerMap, workpieceMap]);
+  }, [bookTarget, db, customerMap, workpieceMap]);
 
   const bookPricePreview = useMemo(() => {
     if (!bookTarget || bookType !== 'zugang') return null;
@@ -284,6 +297,16 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
       ...prev,
       materialien: prev.materialien.filter((m) => m.id !== matId),
       stuecklisten: prev.stuecklisten.filter((s) => s.materialId !== matId),
+      auftraege: prev.auftraege.map((a) =>
+        a.materialOverride
+          ? {
+              ...a,
+              materialOverride: a.materialOverride.filter(
+                (item) => item.materialId !== matId
+              ),
+            }
+          : a
+      ),
     }));
     setMatSheetOpen(false);
   };
@@ -326,7 +349,13 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
           grund,
           bookNotiz || (bookType === 'zugang' ? 'Wareneingang' : 'Manuelle Korrektur'),
           undefined,
-          parsedTotal > 0 ? { gesamtpreis: parsedTotal } : undefined
+          bookType === 'zugang'
+            ? {
+                gesamtpreis: parsedTotal > 0 ? parsedTotal : undefined,
+                belegDatum: bookBelegDatum || undefined,
+                belegAnhang: bookBelegAnhang,
+              }
+            : undefined
         )
       );
     }
@@ -537,7 +566,7 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                     </p>
                     <p className="truncate text-xs text-[#6C747E]">
                       <span className="font-mono">
-                        {formatGermanDate(mov.zeitstempel)}
+                        {formatGermanDate(mov.belegDatum || mov.zeitstempel)}
                       </span>
                       {mov.gesamtpreis && mov.gesamtpreis > 0
                         ? ` · Einkauf ${formatCurrencyEur(mov.gesamtpreis)}${
@@ -549,13 +578,26 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                       {mov.notiz ? ` · ${mov.notiz}` : ''}
                     </p>
                   </div>
-                  <span
-                    className={`shrink-0 font-mono text-sm font-semibold ${
-                      positive ? 'text-[#34D399]' : 'text-[#F87171]'
-                    }`}
-                  >
-                    {positive ? `+${mov.delta}` : mov.delta} {mat?.einheit ?? ''}
-                  </span>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {mov.belegAnhang && (
+                      <button
+                        type="button"
+                        onClick={() => downloadReceiptAttachment(mov.belegAnhang!)}
+                        title={`Beleg herunterladen: ${mov.belegAnhang.name}`}
+                        className="flex min-h-[34px] items-center gap-1 rounded-lg border border-[#2A2F36] bg-[#22262B] px-2 text-xs text-[#E59A38] hover:border-[#E59A38]/50"
+                      >
+                        <Paperclip className="h-3.5 w-3.5" />
+                        <span className="hidden sm:inline">Beleg</span>
+                      </button>
+                    )}
+                    <span
+                      className={`font-mono text-sm font-semibold ${
+                        positive ? 'text-[#34D399]' : 'text-[#F87171]'
+                      }`}
+                    >
+                      {positive ? `+${mov.delta}` : mov.delta} {mat?.einheit ?? ''}
+                    </span>
+                  </div>
                 </div>
               );
             })}
@@ -819,21 +861,37 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
           </div>
 
           {bookType === 'zugang' && (
-            <div>
-              <label className="mb-1.5 block text-sm font-medium text-[#F4F5F6]">
-                Gesamtpreis für diese {bookAmount || '0'} {bookTarget?.einheit ?? 'Stk.'} (€, optional)
-              </label>
-              <input
-                type="number"
-                min={0}
-                step="0.01"
-                value={bookGesamtpreis}
-                onChange={(e) => setBookGesamtpreis(e.target.value)}
-                placeholder="z. B. 520,00"
-                className="min-h-[48px] w-full rounded-xl border border-[#2A2F36] bg-[#111315] px-3.5 font-mono text-base text-[#F4F5F6] placeholder:font-sans placeholder:text-[#6C747E] focus:border-[#E59A38] focus:outline-none"
-              />
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1.5 block text-sm font-medium text-[#F4F5F6]">
+                    Gesamtpreis (€, optional)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.01"
+                    value={bookGesamtpreis}
+                    onChange={(e) => setBookGesamtpreis(e.target.value)}
+                    placeholder="z. B. 520,00"
+                    className="min-h-[48px] w-full rounded-xl border border-[#2A2F36] bg-[#111315] px-3.5 font-mono text-base text-[#F4F5F6] placeholder:font-sans placeholder:text-[#6C747E] focus:border-[#E59A38] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-sm font-medium text-[#F4F5F6]">
+                    Rechnungs-/Zahlungsdatum (EÜR)
+                  </label>
+                  <input
+                    type="date"
+                    value={bookBelegDatum}
+                    onChange={(e) => setBookBelegDatum(e.target.value)}
+                    className="min-h-[48px] w-full rounded-xl border border-[#2A2F36] bg-[#111315] px-3.5 font-mono text-sm text-[#F4F5F6] focus:border-[#E59A38] focus:outline-none"
+                  />
+                </div>
+              </div>
+
               {bookPricePreview && bookTarget && (
-                <div className="mt-2 rounded-xl border border-[#2A2F36] bg-[#111315] p-3 text-xs text-[#A0A8B0] space-y-1">
+                <div className="rounded-xl border border-[#2A2F36] bg-[#111315] p-3 text-xs text-[#A0A8B0] space-y-1">
                   <p className="font-mono text-[#F4F5F6]">
                     Neuer Einkaufspreis aus Buchung:{' '}
                     {formatCurrencyEur(bookPricePreview.purchaseUnitPrice ?? 0)} /{' '}
@@ -862,6 +920,60 @@ export const MaterialsView: React.FC<MaterialsViewProps> = ({
                   )}
                 </div>
               )}
+
+              <div className="rounded-xl border border-[#2A2F36] bg-[#111315] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-[#F4F5F6]">
+                    Rechnung / Beleg lokal anhängen (optional)
+                  </span>
+                  {bookBelegAnhang ? (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => downloadReceiptAttachment(bookBelegAnhang)}
+                        className="flex items-center gap-1 text-xs text-[#34D399] hover:underline"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>
+                          {bookBelegAnhang.name} ({formatFileSize(bookBelegAnhang.sizeBytes)})
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBookBelegAnhang(undefined)}
+                        className="text-xs text-[#F87171] hover:underline"
+                      >
+                        Entfernen
+                      </button>
+                    </div>
+                  ) : (
+                    <label className="cursor-pointer rounded-lg border border-[#2A2F36] bg-[#22262B] px-3 py-1.5 text-xs font-semibold text-[#E59A38] hover:border-[#E59A38]/50">
+                      <span>Foto / PDF wählen</span>
+                      <input
+                        type="file"
+                        accept="image/*,application/pdf"
+                        className="hidden"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setBookError(null);
+                          try {
+                            const processed = await processReceiptFileLocally(file);
+                            setBookBelegAnhang(processed);
+                          } catch (err) {
+                            setBookError(
+                              err instanceof Error
+                                ? err.message
+                                : 'Beleg konnte nicht geladen werden.'
+                            );
+                          }
+                        }}
+                      />
+                    </label>
+                  )}
+                </div>
+              </div>
             </div>
           )}
 

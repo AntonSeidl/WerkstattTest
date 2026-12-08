@@ -33,6 +33,8 @@ export interface Werkstueck {
   bezeichnung: string;
   geschaetzteDauerTage: number;
   startwertArbeitsstunden?: number; // Startwert Arbeitszeit in Stunden bei Neuanlage
+  basispreis?: number; // Startpreis bzw. aktueller Ausgangspreis in EUR
+  basispreisJahr?: number; // Kalenderjahr des Ausgangspreises (z. B. 2026)
   standardQuartale: number;
   aktiv: boolean;
   notiz: string;
@@ -62,11 +64,69 @@ export interface AuftragPause {
   grund?: string; // z. B. "Urlaub"
 }
 
+export interface AuftragMaterialPosition {
+  materialId: string;
+  menge: number;
+}
+
+export interface AuftragZahlung {
+  id: string;
+  datum: string; // YYYY-MM-DD (tatsächlicher Zahlungseingang / Zufluss)
+  betrag: number; // EUR > 0
+  art: 'anzahlung' | 'teilzahlung' | 'schlusszahlung';
+  notiz?: string;
+}
+
+export interface BelegAnhang {
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  dataUrl: string;
+  hochgeladenAm: string;
+}
+
+export type BelegTyp = 'ausgabe' | 'einnahme';
+
+export type BelegKategorie =
+  | 'material'
+  | 'werkzeug'
+  | 'werkstatt_miete'
+  | 'energie_nebenkosten'
+  | 'versand_verpackung'
+  | 'beratung_versicherung'
+  | 'sonstige_ausgabe'
+  | 'auftrag_einnahme'
+  | 'sonstige_einnahme';
+
+export interface BelegEintrag {
+  id: string;
+  typ: BelegTyp;
+  datum: string; // YYYY-MM-DD (Rechnungs-/Zahlungsdatum für EÜR)
+  betrag: number; // EUR >= 0
+  kategorie: BelegKategorie;
+  bezeichnung: string; // Lieferant / Beschreibung / Rechnungsempfänger
+  belegnummer?: string;
+  land: string; // ISO-2 Ländercode (Standard 'DE')
+  auftragId?: string;
+  notiz: string;
+  anhang?: BelegAnhang;
+  erstelltAm: string;
+  aktualisiertAm: string;
+}
+
 export interface Auftrag {
   id: string;
   auftragsnummer: string;
   kundeId: string;
   werkstueckId: string;
+  /** Optionale auftragsspezifische Materialliste (überschreibt Werkstück-Standard) */
+  materialOverride?: AuftragMaterialPosition[];
+  /** Vereinbarter Auftragspreis in EUR (bleibt bei späteren Werkstück-Preisänderungen unverändert) */
+  auftragspreis?: number;
+  /** ISO-2 Ländercode für die Kleinunternehmerregelung (Standard 'DE') */
+  land?: string;
+  /** Tatsächliche Zahlungseingänge (Anzahlungen / Schlusszahlungen) für EÜR & Umsatzgrenze */
+  zahlungen?: AuftragZahlung[];
   bestelldatum: string; // YYYY-MM-DD
   geplantesQuartal: string; // YYYY-Q1 .. YYYY-Q4
   geplanterStart?: string; // Optional YYYY-MM-DD für zukünftige Zeitplanung
@@ -93,6 +153,8 @@ export interface Lagerbewegung {
   grund: LagerbewegungGrund;
   gesamtpreis?: number; // Gesamtpreis eines Wareneingangs in EUR
   stueckpreis?: number; // Berechneter Stückpreis aus dem Einkauf in EUR
+  belegDatum?: string; // Optionales Rechnungs-/Zahlungsdatum (YYYY-MM-DD) für EÜR
+  belegAnhang?: BelegAnhang; // Optionaler lokal gespeicherter Rechnungsscan/PDF
   referenzAuftragId?: string;
   zeitstempel: string;
   notiz: string;
@@ -102,6 +164,8 @@ export interface VaultSettings {
   autoLockMinutes: number;
   planungsModus: PlanungsModus;
   woechentlicheArbeitsstunden: number; // Standard-Wochenarbeitszeit in Stunden
+  /** Individuelle Kleinunternehmer-Umsatzgrenzen je ISO-2 Land in EUR */
+  kleinunternehmerLimits?: Record<string, number>;
 }
 
 export interface WorkshopDatabase {
@@ -112,6 +176,7 @@ export interface WorkshopDatabase {
   kunden: Kunde[];
   auftraege: Auftrag[];
   lagerbewegungen: Lagerbewegung[];
+  belege?: BelegEintrag[];
   settings: VaultSettings;
 }
 

@@ -21,9 +21,9 @@ import {
   formatQuarterLabel,
   getCurrentQuarter,
   getMonthEndDepositStatus,
+  getOrderMaterialList,
   getRemainingMaterialNeedForOrder,
   getTodayIsoDate,
-  getWerkstueckMaterialList,
   isOrderActive,
   isOrderPaused,
   parseQuarter,
@@ -46,7 +46,7 @@ interface DashboardViewProps {
   ) => void;
   onQuickStockEntry: (material: Material) => void;
   onOpenOrdersWithoutDeposit: () => void;
-  onNavigateTab: (tab: 'dashboard' | 'orders' | 'materials' | 'vault') => void;
+  onNavigateTab: (tab: 'dashboard' | 'orders' | 'materials' | 'accounting' | 'vault') => void;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -350,7 +350,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   {overdueOrders.map((order) => {
                     const kunde = customerMap.get(order.kundeId);
                     const ws = workpieceMap.get(order.werkstueckId);
-                    const mats = getWerkstueckMaterialList(db, order.werkstueckId);
+                    const mats = getOrderMaterialList(db, order);
                     const alloc = orderAllocations.get(order.id);
                     const workTime = calculateOrderWorkTime(
                       order,
@@ -369,6 +369,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                               {order.geplantesQuartal}
                             </span>{' '}
                             · {ws?.bezeichnung ?? 'Werkstück'} · {kunde?.name ?? 'Kunde'}
+                            {typeof order.auftragspreis === 'number' &&
+                            order.auftragspreis > 0 ? (
+                              <span className="font-mono text-xs text-[#E59A38]">
+                                {' '}
+                                · {formatCurrencyEur(order.auftragspreis)}
+                              </span>
+                            ) : null}
                           </span>
                           {workTime && (
                             <span className="mt-0.5 block font-mono text-xs text-[#38BDF8]">
@@ -448,7 +455,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 {currentQuarterOrders.map((order) => {
                   const kunde = customerMap.get(order.kundeId);
                   const ws = workpieceMap.get(order.werkstueckId);
-                  const mats = getWerkstueckMaterialList(db, order.werkstueckId);
+                  const mats = getOrderMaterialList(db, order);
                   const alloc = orderAllocations.get(order.id);
                   const matCost = calculateOrderMaterialCost(db, order);
                   const workTime = calculateOrderWorkTime(
@@ -482,6 +489,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             Kunde: <span className="text-[#F4F5F6]">{kunde?.name ?? 'Unbekannt'}</span>
                             <span className="mx-1.5 text-[#6C747E]">·</span>
                             Bestellt {formatGermanDate(order.bestelldatum)}
+                            {typeof order.auftragspreis === 'number' &&
+                            order.auftragspreis > 0 && (
+                              <>
+                                <span className="mx-1.5 text-[#6C747E]">·</span>
+                                <span className="font-mono text-[#E59A38]">
+                                  {formatCurrencyEur(order.auftragspreis)}
+                                </span>
+                              </>
+                            )}
                           </p>
                           {workTime && (
                             <p className="mt-1 font-mono text-xs text-[#38BDF8]">
@@ -666,7 +682,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         {qOrders.map((order) => {
                           const kunde = customerMap.get(order.kundeId);
                           const ws = workpieceMap.get(order.werkstueckId);
-                          const mats = getWerkstueckMaterialList(db, order.werkstueckId);
+                          const mats = getOrderMaterialList(db, order);
                           const alloc = orderAllocations.get(order.id);
                           const showPerOrderMissing =
                             qOrders.length > 1 && alloc?.status === 'fehlt';
@@ -897,6 +913,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <strong className="text-[#F4F5F6]">
                 {customerMap.get(completeTarget.kundeId)?.name ?? 'Kunde'}
               </strong>
+              {typeof completeTarget.auftragspreis === 'number' &&
+                completeTarget.auftragspreis > 0 && (
+                  <>
+                    <br />
+                    Auftragspreis:{' '}
+                    <strong className="font-mono text-[#F4F5F6]">
+                      {formatCurrencyEur(completeTarget.auftragspreis)}
+                    </strong>
+                  </>
+                )}
               {calculateOrderMaterialCost(db, completeTarget) > 0 && (
                 <>
                   <br />
@@ -956,7 +982,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <span>
                   Restliches Material automatisch vom physischen Lagerbestand abbuchen
                   <span className="mt-1 block font-mono text-xs text-[#A0A8B0]">
-                    {getWerkstueckMaterialList(db, completeTarget.werkstueckId)
+                    {getOrderMaterialList(db, completeTarget)
                       .map((m) => ({
                         ...m,
                         rem: getRemainingMaterialNeedForOrder(
@@ -991,7 +1017,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  const mats = getWerkstueckMaterialList(db, completeTarget.werkstueckId)
+                  const mats = getOrderMaterialList(db, completeTarget)
                     .map((m) => ({
                       ...m,
                       rem: getRemainingMaterialNeedForOrder(

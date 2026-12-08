@@ -16,7 +16,9 @@ import {
   addQuarters,
   calculateOrderMaterialAllocations,
   calculateOrderMaterialCost,
+  calculateOrderMaterialListCost,
   calculateOrderWorkTime,
+  calculateSuggestedWorkpiecePrice,
   calculateWorkpieceMaterialCost,
   calculateWorkpieceWorkTimeStats,
   compareQuarters,
@@ -28,15 +30,21 @@ import {
   generateQuarterOptions,
   getActiveOrdersInQuarter,
   getCurrentQuarter,
+  getDateCalendarYear,
   getDeductedQtyForOrder,
   getNextFreeQuarter,
   getNextOrderNumber,
+  getOrderMaterialExcessDeductions,
+  getOrderMaterialList,
+  getOrderPaidTotal,
   getRemainingMaterialNeedForOrder,
   getTodayIsoDate,
   getWerkstueckMaterialList,
   isOrderActive,
   isOrderPaused,
+  parseQuarter,
   pauseOrderWork,
+  reconcileExcessOrderDeductions,
   reconcileOrderMaterialFlags,
   resumeOrderWork,
   revertOrderStockDeduction,
@@ -44,11 +52,20 @@ import {
   setOrderMaterialDeductedState,
   snapshotLegacyDeductedMengen,
   startOrderWork,
+  ZAHLUNG_ART_LABELS,
 } from '../domain/calculations';
+import {
+  COUNTRY_OPTIONS,
+  DEFAULT_COUNTRY_CODE,
+  getCountryName,
+  normalizeCountryCode,
+} from '../domain/countries';
 import type {
   Auftrag,
+  AuftragMaterialPosition,
   AuftragPause,
   AuftragStatus,
+  AuftragZahlung,
   Kunde,
   Werkstueck,
   WerkstueckMaterial,
@@ -145,8 +162,21 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [showDurationFields, setShowDurationFields] = useState(false);
   const [deductStockOnSave, setDeductStockOnSave] = useState(true);
   const [restockOnReopen, setRestockOnReopen] = useState(true);
+  const [restockExcessOnSave, setRestockExcessOnSave] = useState(true);
   const [activeOrderMatDeducted, setActiveOrderMatDeducted] = useState(false);
   const [activeOrderAdjustPhysical, setActiveOrderAdjustPhysical] = useState(false);
+  const [hasCustomMaterials, setHasCustomMaterials] = useState(false);
+  const [orderMaterialRows, setOrderMaterialRows] = useState<AuftragMaterialPosition[]>([]);
+  const [showMaterialEditor, setShowMaterialEditor] = useState(false);
+  const [orderPriceInput, setOrderPriceInput] = useState('');
+  const [orderPriceManuallyEdited, setOrderPriceManuallyEdited] = useState(false);
+  const [updateWorkpieceBasePrice, setUpdateWorkpieceBasePrice] = useState(true);
+  const [orderLand, setOrderLand] = useState(DEFAULT_COUNTRY_CODE);
+  const [orderZahlungen, setOrderZahlungen] = useState<AuftragZahlung[]>([]);
+  const [newPayDatum, setNewPayDatum] = useState(getTodayIsoDate());
+  const [newPayArt, setNewPayArt] = useState<AuftragZahlung['art']>('anzahlung');
+  const [newPayBetrag, setNewPayBetrag] = useState('');
+  const [newPayNotiz, setNewPayNotiz] = useState('');
   const [orderFormError, setOrderFormError] = useState<string | null>(null);
 
   // Workpiece Sheet State
@@ -155,6 +185,10 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [wsName, setWsName] = useState('');
   const [wsDauerTage, setWsDauerTage] = useState('60');
   const [wsStartwertStunden, setWsStartwertStunden] = useState('');
+  const [wsBasispreis, setWsBasispreis] = useState('');
+  const [wsBasispreisJahr, setWsBasispreisJahr] = useState(
+    String(new Date().getFullYear())
+  );
   const [wsAktiv, setWsAktiv] = useState(true);
   const [wsNotiz, setWsNotiz] = useState('');
   const [wsBomRows, setWsBomRows] = useState<
@@ -208,7 +242,23 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     [db.materialien]
   );
 
+  const formatPriceInput = (amount?: number | null): string => {
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+      return '';
+    }
+    return String(roundCurrency(amount));
+  };
+
   const openCreateOrderSheet = (prefillQuarter?: string) => {
+    const defaultWsId =
+      db.werkstuecke.find((w) => w.aktiv)?.id ?? db.werkstuecke[0]?.id ?? '';
+    const todayIso = getTodayIsoDate();
+    const targetQuarter = prefillQuarter ?? getNextFreeQuarter(db);
+    const defaultWs = workpieceMap.get(defaultWsId);
+    const initialSuggestion = calculateSuggestedWorkpiecePrice(
+      defaultWs,
+      parseQuarter(targetQuarter).year
+    );
     setSubTab('auftraege');
     setEditingOrder(null);
     setCustomerMode(db.kunden.length > 0 ? 'existing' : 'new');
@@ -216,11 +266,26 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     setNewCustName('');
     setNewCustKontakt('');
     setNewCustAdresse('');
-    setSelectedWerkstueckId(
-      db.werkstuecke.find((w) => w.aktiv)?.id ?? db.werkstuecke[0]?.id ?? ''
+    setSelectedWerkstueckId(defaultWsId);
+    setHasCustomMaterials(false);
+    setOrderMaterialRows(
+      getWerkstueckMaterialList(db, defaultWsId).map((l) => ({
+        materialId: l.material.id,
+        menge: l.mengeProWerkstueck,
+      }))
     );
-    setBestelldatum(getTodayIsoDate());
-    setGeplantesQuartal(prefillQuarter ?? getNextFreeQuarter(db));
+    setShowMaterialEditor(false);
+    setBestelldatum(todayIso);
+    setOrderPriceInput(formatPriceInput(initialSuggestion.suggestedPrice));
+    setOrderPriceManuallyEdited(false);
+    setUpdateWorkpieceBasePrice(true);
+    setOrderLand(DEFAULT_COUNTRY_CODE);
+    setOrderZahlungen([]);
+    setNewPayDatum(todayIso);
+    setNewPayArt('anzahlung');
+    setNewPayBetrag('');
+    setNewPayNotiz('');
+    setGeplantesQuartal(targetQuarter);
     setOrderStatus('offen');
     setArbeitsbeginnDatum('');
     setAbschlussDatum('');
@@ -233,6 +298,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     setShowDurationFields(db.settings.planungsModus === 'dauer');
     setDeductStockOnSave(true);
     setRestockOnReopen(true);
+    setRestockExcessOnSave(true);
     setActiveOrderMatDeducted(false);
     setActiveOrderAdjustPhysical(false);
     setOrderFormError(null);
@@ -249,7 +315,32 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     setNewCustKontakt('');
     setNewCustAdresse('');
     setSelectedWerkstueckId(order.werkstueckId);
+    const hasOverride = order.materialOverride !== undefined;
+    setHasCustomMaterials(hasOverride);
+    const effectiveLinks = getOrderMaterialList(db, order);
+    setOrderMaterialRows(
+      effectiveLinks.map((l) => ({
+        materialId: l.material.id,
+        menge: l.mengeProWerkstueck,
+      }))
+    );
+    setShowMaterialEditor(hasOverride);
     setBestelldatum(order.bestelldatum);
+    setOrderPriceInput(formatPriceInput(order.auftragspreis));
+    setOrderPriceManuallyEdited(true);
+    setUpdateWorkpieceBasePrice(false);
+    setOrderLand(normalizeCountryCode(order.land));
+    setOrderZahlungen(
+      order.zahlungen ? order.zahlungen.map((z) => ({ ...z })) : []
+    );
+    setNewPayDatum(getTodayIsoDate());
+    setNewPayArt(
+      order.zahlungen && order.zahlungen.length > 0
+        ? 'schlusszahlung'
+        : 'anzahlung'
+    );
+    setNewPayBetrag('');
+    setNewPayNotiz('');
     setGeplantesQuartal(order.geplantesQuartal);
     setOrderStatus(order.status);
     setArbeitsbeginnDatum(order.arbeitsbeginnDatum ?? '');
@@ -278,10 +369,10 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     );
     setDeductStockOnSave(true);
     setRestockOnReopen(true);
-    const links = getWerkstueckMaterialList(db, order.werkstueckId);
+    setRestockExcessOnSave(true);
     const isFullyDeducted =
-      links.length > 0
-        ? links.every(
+      effectiveLinks.length > 0
+        ? effectiveLinks.every(
             (m) =>
               getRemainingMaterialNeedForOrder(
                 order,
@@ -381,11 +472,73 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     [db, geplantesQuartal, editingOrder?.id]
   );
 
+  const buildCleanOverride = (
+    customEnabled: boolean,
+    rows: AuftragMaterialPosition[]
+  ): AuftragMaterialPosition[] | undefined => {
+    if (!customEnabled) return undefined;
+    const merged = new Map<string, number>();
+    for (const row of rows) {
+      if (row.materialId && Number.isFinite(row.menge) && row.menge > 0) {
+        merged.set(row.materialId, (merged.get(row.materialId) ?? 0) + row.menge);
+      }
+    }
+    return Array.from(merged.entries()).map(([materialId, menge]) => ({
+      materialId,
+      menge,
+    }));
+  };
+
+  const cleanedOrderMaterialOverride = useMemo(
+    () => buildCleanOverride(hasCustomMaterials, orderMaterialRows),
+    [hasCustomMaterials, orderMaterialRows]
+  );
+
+  const syncDeductedFlagsForMaterialSelection = (
+    nextWsId: string,
+    nextCustomEnabled: boolean,
+    nextRows: AuftragMaterialPosition[]
+  ) => {
+    if (!editingOrder) return;
+    const nextOverride = buildCleanOverride(nextCustomEnabled, nextRows);
+    const savedMengen = snapshotLegacyDeductedMengen(db, editingOrder);
+    const previewOrder: Auftrag = {
+      ...editingOrder,
+      werkstueckId: nextWsId,
+      materialOverride: nextOverride,
+      abgebuchteMengen: savedMengen,
+    };
+    const nextLinks = getOrderMaterialList(db, previewOrder);
+    const allSatisfied =
+      nextLinks.length > 0 &&
+      nextLinks.every(
+        (m) =>
+          getRemainingMaterialNeedForOrder(
+            previewOrder,
+            m.material.id,
+            m.mengeProWerkstueck
+          ) === 0
+      );
+    setActiveOrderMatDeducted(allSatisfied);
+    setActiveOrderAdjustPhysical(false);
+  };
+
   const editOrderMaterialPreview = useMemo(() => {
-    const selectedLinks = getWerkstueckMaterialList(db, selectedWerkstueckId);
+    const previewShape = {
+      werkstueckId: selectedWerkstueckId,
+      materialOverride: cleanedOrderMaterialOverride,
+    };
+    const selectedLinks = getOrderMaterialList(db, previewShape);
+    const listCost = selectedLinks.reduce(
+      (sum, link) =>
+        sum + link.mengeProWerkstueck * Math.max(0, link.material.einkaufspreisProEinheit ?? 0),
+      0
+    );
+
     if (!editingOrder) {
       return {
         selectedLinks,
+        listCost: roundCurrency(listCost),
         reconciledPreview: null as Auftrag | null,
         remainingItems: selectedLinks.map((m) => ({
           ...m,
@@ -397,6 +550,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           deducted: number;
           needed: number;
         }>,
+        excessItems: [] as ReturnType<typeof getOrderMaterialExcessDeductions>,
         hasAnySavedDeduction: false,
         isFullyDeductedForSelected: false,
       };
@@ -406,6 +560,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     const previewBase: Auftrag = {
       ...editingOrder,
       werkstueckId: selectedWerkstueckId,
+      materialOverride: cleanedOrderMaterialOverride,
       abgebuchteMengen: savedMengen,
     };
     const reconciledPreview = reconcileOrderMaterialFlags(db, previewBase);
@@ -429,6 +584,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         deducted: x.deducted,
         needed: x.mengeProWerkstueck,
       }));
+    const excessItems = getOrderMaterialExcessDeductions(db, previewBase);
     const hasAnySavedDeduction =
       editingOrder.materialAbgebucht ||
       (editingOrder.abgebuchteMaterialIds?.length ?? 0) > 0 ||
@@ -436,13 +592,15 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
     return {
       selectedLinks,
+      listCost: roundCurrency(listCost),
       reconciledPreview,
       remainingItems,
       alreadyDeductedItems,
+      excessItems,
       hasAnySavedDeduction,
       isFullyDeductedForSelected: reconciledPreview.materialAbgebucht,
     };
-  }, [db, editingOrder, selectedWerkstueckId]);
+  }, [db, editingOrder, selectedWerkstueckId, cleanedOrderMaterialOverride]);
 
   const orderSheetAllocation = useMemo(() => {
     if (!orderSheetOpen || !selectedWerkstueckId) return null;
@@ -459,6 +617,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       const previewOrder: Auftrag = {
         ...editingOrder,
         werkstueckId: selectedWerkstueckId,
+        materialOverride: cleanedOrderMaterialOverride,
         bestelldatum,
         geplantesQuartal,
         status: orderStatus,
@@ -470,6 +629,11 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           a.id === editingOrder.id ? previewOrder : a
         ),
       };
+      simDb = reconcileExcessOrderDeductions(
+        simDb,
+        editingOrder.id,
+        restockExcessOnSave
+      );
       if (
         activeOrderMatDeducted !==
         editOrderMaterialPreview.isFullyDeductedForSelected
@@ -490,6 +654,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       auftragsnummer: '',
       kundeId: selectedCustomerId,
       werkstueckId: selectedWerkstueckId,
+      materialOverride: cleanedOrderMaterialOverride,
       bestelldatum,
       geplantesQuartal,
       status: orderStatus,
@@ -506,11 +671,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   }, [
     orderSheetOpen,
     selectedWerkstueckId,
+    cleanedOrderMaterialOverride,
     orderStatus,
     editingOrder,
     db,
     bestelldatum,
     geplantesQuartal,
+    restockExcessOnSave,
     activeOrderMatDeducted,
     activeOrderAdjustPhysical,
     editOrderMaterialPreview.isFullyDeductedForSelected,
@@ -577,6 +744,46 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     completeEndDate,
     db.settings.woechentlicheArbeitsstunden,
   ]);
+
+  const orderYear = useMemo(
+    () => parseQuarter(geplantesQuartal).year,
+    [geplantesQuartal]
+  );
+
+  const selectedWorkpiece = useMemo(
+    () => workpieceMap.get(selectedWerkstueckId),
+    [workpieceMap, selectedWerkstueckId]
+  );
+
+  const orderPriceSuggestion = useMemo(
+    () => calculateSuggestedWorkpiecePrice(selectedWorkpiece, orderYear),
+    [selectedWorkpiece, orderYear]
+  );
+
+  const parsedOrderPricePreview = useMemo(() => {
+    const trimmed = orderPriceInput.trim().replace(',', '.');
+    if (!trimmed) return undefined;
+    const val = Number(trimmed);
+    return Number.isFinite(val) && val > 0 ? roundCurrency(val) : undefined;
+  }, [orderPriceInput]);
+
+  const wsSheetPriceNextYearPreview = useMemo(() => {
+    const priceNum = Number(wsBasispreis.trim().replace(',', '.'));
+    const yearNum = Number(wsBasispreisJahr.trim());
+    if (
+      !Number.isFinite(priceNum) ||
+      priceNum <= 0 ||
+      !Number.isInteger(yearNum) ||
+      yearNum < 1900 ||
+      yearNum > 2200
+    ) {
+      return null;
+    }
+    return {
+      nextYear: yearNum + 1,
+      nextPrice: roundCurrency(priceNum * 1.03),
+    };
+  }, [wsBasispreis, wsBasispreisJahr]);
 
   const wsSheetMaterialCost = useMemo(() => {
     let total = 0;
@@ -646,6 +853,35 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       ? Number(weeklyHoursOverride)
       : undefined;
 
+    let parsedOrderPrice: number | undefined;
+    if (orderPriceInput.trim() !== '') {
+      const rawPrice = Number(orderPriceInput.trim().replace(',', '.'));
+      if (!Number.isFinite(rawPrice) || rawPrice < 0) {
+        setOrderFormError('Bitte einen gültigen Auftragspreis in EUR eingeben.');
+        return;
+      }
+      parsedOrderPrice = rawPrice > 0 ? roundCurrency(rawPrice) : undefined;
+    }
+
+    const finalZahlungen: AuftragZahlung[] = [...orderZahlungen];
+    if (newPayBetrag.trim() !== '') {
+      const pendingPay = Number(newPayBetrag.trim().replace(',', '.'));
+      if (!Number.isFinite(pendingPay) || pendingPay < 0) {
+        setOrderFormError('Bitte einen gültigen Zahlungsbetrag in EUR eingeben.');
+        return;
+      }
+      if (pendingPay > 0) {
+        finalZahlungen.push({
+          id: createId('pay'),
+          datum: newPayDatum || getTodayIsoDate(),
+          betrag: roundCurrency(pendingPay),
+          art: newPayArt,
+          notiz: newPayNotiz.trim() || undefined,
+        });
+      }
+    }
+    const normalizedLand = normalizeCountryCode(orderLand);
+
     const now = new Date().toISOString();
     const parsedOverride = dauerOverride.trim() ? Number(dauerOverride) : undefined;
     const matSummary = editOrderMaterialPreview.remainingItems
@@ -661,6 +897,20 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       const hasAnySavedDeduction = editOrderMaterialPreview.hasAnySavedDeduction;
       const isReconciledFullyDeducted =
         editOrderMaterialPreview.isFullyDeductedForSelected;
+      const excessSummary = editOrderMaterialPreview.excessItems
+        .map((x) => `+${x.excessQty} ${x.material.einheit} ${x.material.name}`)
+        .join(', ');
+      const hasExcessToHandle = editOrderMaterialPreview.excessItems.length > 0;
+      const previousEffectiveLinks = getOrderMaterialList(db, editingOrder);
+      const materialListChanged =
+        editingOrder.werkstueckId !== selectedWerkstueckId ||
+        previousEffectiveLinks.length !== editOrderMaterialPreview.selectedLinks.length ||
+        previousEffectiveLinks.some(
+          (prevLink, idx) =>
+            editOrderMaterialPreview.selectedLinks[idx]?.material.id !== prevLink.material.id ||
+            editOrderMaterialPreview.selectedLinks[idx]?.mengeProWerkstueck !==
+              prevLink.mengeProWerkstueck
+        );
 
       const shouldDeductOnComplete =
         orderStatus === 'abgeschlossen' &&
@@ -685,6 +935,10 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             ...a,
             kundeId: finalCustomerId,
             werkstueckId: selectedWerkstueckId,
+            materialOverride: cleanedOrderMaterialOverride,
+            auftragspreis: parsedOrderPrice,
+            land: normalizedLand,
+            zahlungen: finalZahlungen,
             bestelldatum,
             geplantesQuartal,
             geplanterStart: geplanterStart || undefined,
@@ -701,17 +955,47 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             status: orderStatus,
             abgebuchteMengen: snapshottedMengen,
             materialkostenSnapshot:
-              orderStatus === 'abgeschlossen' ? a.materialkostenSnapshot : undefined,
+              orderStatus === 'abgeschlossen'
+                ? calculateOrderMaterialListCost(prev, {
+                    ...a,
+                    werkstueckId: selectedWerkstueckId,
+                    materialOverride: cleanedOrderMaterialOverride,
+                  })
+                : undefined,
             notiz: orderNotiz.trim(),
             aktualisiertAm: now,
           };
           return reconcileOrderMaterialFlags(prev, updated);
         });
+        const nextWerkstuecke =
+          updateWorkpieceBasePrice && parsedOrderPrice && parsedOrderPrice > 0
+            ? prev.werkstuecke.map((w) => {
+                if (w.id !== selectedWerkstueckId) return w;
+                const prevYear = w.basispreisJahr ?? 0;
+                if (w.basispreis && w.basispreis > 0 && orderYear < prevYear) {
+                  return w;
+                }
+                return {
+                  ...w,
+                  basispreis: parsedOrderPrice,
+                  basispreisJahr: orderYear,
+                };
+              })
+            : prev.werkstuecke;
         let nextDb: WorkshopDatabase = {
           ...prev,
           kunden: nextKunden,
+          werkstuecke: nextWerkstuecke,
           auftraege: nextAuftraege,
         };
+
+        if (orderStatus !== 'storniert' && hasExcessToHandle) {
+          nextDb = reconcileExcessOrderDeductions(
+            nextDb,
+            editingOrder.id,
+            restockExcessOnSave
+          );
+        }
 
         if (shouldDeductOnComplete) {
           nextDb = completeOrderWithStockDeduction(nextDb, editingOrder.id, true, {
@@ -743,10 +1027,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       });
 
       if (shouldDeductOnComplete) {
+        const extraRestock =
+          hasExcessToHandle && restockExcessOnSave && excessSummary
+            ? ` · Zurückgebucht: ${excessSummary}`
+            : '';
         setCompletionBanner(
           `Auftrag #${editingOrder.auftragsnummer} abgeschlossen${
             matSummary ? ` · Vom Lager abgebucht: ${matSummary}` : ''
-          }.`
+          }${extraRestock}.`
         );
       } else if (shouldRestockOnReopen) {
         setCompletionBanner(
@@ -764,6 +1052,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             ? `Auftrag #${editingOrder.auftragsnummer}: Material zurückgebucht und wieder reserviert.`
             : `Auftrag #${editingOrder.auftragsnummer}: Material wieder für den Auftrag reserviert.`
         );
+      } else if (hasExcessToHandle && restockExcessOnSave && excessSummary) {
+        setCompletionBanner(
+          `Auftrag #${editingOrder.auftragsnummer} angepasst · Zurück in den Lagerbestand gebucht: ${excessSummary}.`
+        );
+      } else if (isNextActive && materialListChanged) {
+        setCompletionBanner(
+          `Auftrag #${editingOrder.auftragsnummer}: Materialbedarf angepasst und Reservierung im Bestand aktualisiert.`
+        );
       }
     } else {
       const newOrder: Auftrag = {
@@ -771,6 +1067,10 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         auftragsnummer: getNextOrderNumber(db),
         kundeId: finalCustomerId,
         werkstueckId: selectedWerkstueckId,
+        materialOverride: cleanedOrderMaterialOverride,
+        auftragspreis: parsedOrderPrice,
+        land: normalizedLand,
+        zahlungen: finalZahlungen,
         bestelldatum,
         geplantesQuartal,
         geplanterStart: geplanterStart || undefined,
@@ -794,9 +1094,25 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       const shouldDeduct = orderStatus === 'abgeschlossen' && deductStockOnSave;
 
       onUpdateDb((prev) => {
+        const nextWerkstuecke =
+          updateWorkpieceBasePrice && parsedOrderPrice && parsedOrderPrice > 0
+            ? prev.werkstuecke.map((w) => {
+                if (w.id !== selectedWerkstueckId) return w;
+                const prevYear = w.basispreisJahr ?? 0;
+                if (w.basispreis && w.basispreis > 0 && orderYear < prevYear) {
+                  return w;
+                }
+                return {
+                  ...w,
+                  basispreis: parsedOrderPrice,
+                  basispreisJahr: orderYear,
+                };
+              })
+            : prev.werkstuecke;
         let nextDb: WorkshopDatabase = {
           ...prev,
           kunden: createdCustomer ? [createdCustomer, ...prev.kunden] : prev.kunden,
+          werkstuecke: nextWerkstuecke,
           auftraege: [...prev.auftraege, newOrder],
         };
         if (orderStatus === 'abgeschlossen') {
@@ -834,6 +1150,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     setWsName('');
     setWsDauerTage('60');
     setWsStartwertStunden('');
+    setWsBasispreis('');
+    setWsBasispreisJahr(String(new Date().getFullYear()));
     setWsAktiv(true);
     setWsNotiz('');
     setWsBomRows(
@@ -853,6 +1171,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       ws.startwertArbeitsstunden && ws.startwertArbeitsstunden > 0
         ? String(ws.startwertArbeitsstunden)
         : ''
+    );
+    setWsBasispreis(
+      ws.basispreis && ws.basispreis > 0
+        ? String(roundCurrency(ws.basispreis))
+        : ''
+    );
+    setWsBasispreisJahr(
+      String(ws.basispreisJahr ?? getDateCalendarYear(ws.erstelltAm))
     );
     setWsAktiv(ws.aktiv);
     setWsNotiz(ws.notiz);
@@ -878,6 +1204,26 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       parsedStartwert > 0
         ? Math.round(parsedStartwert * 10) / 10
         : undefined;
+
+    let basispreis: number | undefined;
+    let basispreisJahr: number | undefined;
+    if (wsBasispreis.trim() !== '') {
+      const parsedPrice = Number(wsBasispreis.trim().replace(',', '.'));
+      if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+        setWsError('Bitte einen gültigen Start-/Ausgangspreis in EUR eingeben.');
+        return;
+      }
+      if (parsedPrice > 0) {
+        const parsedYear = Number(wsBasispreisJahr.trim());
+        if (!Number.isInteger(parsedYear) || parsedYear < 1900 || parsedYear > 2200) {
+          setWsError('Bitte ein gültiges Kalenderjahr für den Werkstückpreis eingeben.');
+          return;
+        }
+        basispreis = roundCurrency(parsedPrice);
+        basispreisJahr = parsedYear;
+      }
+    }
+
     const wsId = editingWs ? editingWs.id : createId('ws');
 
     const mergedMap = new Map<string, number>();
@@ -905,6 +1251,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   bezeichnung: wsName.trim(),
                   geschaetzteDauerTage: dauer,
                   startwertArbeitsstunden,
+                  basispreis,
+                  basispreisJahr,
                   aktiv: wsAktiv,
                   notiz: wsNotiz.trim(),
                 }
@@ -917,6 +1265,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               bezeichnung: wsName.trim(),
               geschaetzteDauerTage: dauer,
               startwertArbeitsstunden,
+              basispreis,
+              basispreisJahr,
               standardQuartale: 1,
               aktiv: wsAktiv,
               notiz: wsNotiz.trim(),
@@ -1191,13 +1541,15 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               {filteredOrders.map((order) => {
                 const kunde = customerMap.get(order.kundeId);
                 const ws = workpieceMap.get(order.werkstueckId);
-                const mats = getWerkstueckMaterialList(db, order.werkstueckId);
+                const mats = getOrderMaterialList(db, order);
                 const matCost = calculateOrderMaterialCost(db, order);
                 const workTime = calculateOrderWorkTime(
                   order,
                   db.settings.woechentlicheArbeitsstunden
                 );
                 const paused = isOrderPaused(order);
+                const landCode = normalizeCountryCode(order.land);
+                const paidTotal = getOrderPaidTotal(order);
                 const dauer =
                   order.geschaetzteDauerTageOverride ?? ws?.geschaetzteDauerTage;
 
@@ -1229,6 +1581,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             ? 'In Arbeit · Pausiert (Urlaub)'
                             : STATUS_LABEL[order.status]}
                         </span>
+                        {landCode !== DEFAULT_COUNTRY_CODE && (
+                          <>
+                            <span className="text-[#6C747E]">·</span>
+                            <span className="font-mono font-semibold text-[#A0A8B0]">
+                              {getCountryName(landCode)} ({landCode})
+                            </span>
+                          </>
+                        )}
                       </div>
 
                       <h3 className="mt-1 font-display text-base font-semibold text-[#F4F5F6]">
@@ -1242,6 +1602,20 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         <span className="font-mono">
                           {formatGermanDate(order.bestelldatum)}
                         </span>
+                        {typeof order.auftragspreis === 'number' &&
+                          order.auftragspreis > 0 && (
+                            <>
+                              <span className="mx-1.5 text-[#6C747E]">·</span>
+                              <span className="font-mono text-[#E59A38]">
+                                {formatCurrencyEur(order.auftragspreis)}
+                              </span>
+                              {paidTotal > 0 && (
+                                <span className="ml-1.5 font-mono text-xs text-[#34D399]">
+                                  (bezahlt: {formatCurrencyEur(paidTotal)})
+                                </span>
+                              )}
+                            </>
+                          )}
                         {dauer && db.settings.planungsModus === 'dauer' && (
                           <>
                             <span className="mx-1.5 text-[#6C747E]">·</span>
@@ -1384,6 +1758,11 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 const mats = getWerkstueckMaterialList(db, ws.id);
                 const matCost = calculateWorkpieceMaterialCost(db, ws.id);
                 const workStats = calculateWorkpieceWorkTimeStats(db, ws.id);
+                const currentYear = new Date().getFullYear();
+                const priceSuggestion = calculateSuggestedWorkpiecePrice(
+                  ws,
+                  currentYear
+                );
 
                 return (
                   <div
@@ -1396,12 +1775,41 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           {ws.bezeichnung}
                         </h3>
                         <span className="font-mono text-xs text-[#E59A38] shrink-0">
-                          {formatCurrencyEur(matCost)}
+                          {priceSuggestion.basePrice !== null
+                            ? formatCurrencyEur(
+                                priceSuggestion.suggestedPrice ?? priceSuggestion.basePrice
+                              )
+                            : formatCurrencyEur(matCost)}
                         </span>
                       </div>
                       {ws.notiz && (
                         <p className="mt-1 text-xs text-[#A0A8B0]">{ws.notiz}</p>
                       )}
+
+                      {/* Werkstückpreis & Inflationsvorschlag */}
+                      <div className="mt-3 rounded-xl border border-[#2A2F36] bg-[#111315] px-3.5 py-2.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[#A0A8B0]">
+                            Werkstückpreis
+                            {priceSuggestion.baseYear
+                              ? ` (Basis ${priceSuggestion.baseYear})`
+                              : ''}
+                          </span>
+                          <span className="font-mono font-semibold text-[#F4F5F6]">
+                            {priceSuggestion.basePrice !== null
+                              ? formatCurrencyEur(priceSuggestion.basePrice)
+                              : 'Nicht hinterlegt'}
+                          </span>
+                        </div>
+                        {priceSuggestion.basePrice !== null &&
+                          priceSuggestion.suggestedPrice !== null &&
+                          priceSuggestion.yearsElapsed > 0 && (
+                            <p className="mt-1 font-mono text-[11px] text-[#E59A38]">
+                              Vorschlag {currentYear} (+3 %/Jahr):{' '}
+                              {formatCurrencyEur(priceSuggestion.suggestedPrice)}
+                            </p>
+                          )}
+                      </div>
 
                       {/* Durchschnittliche Arbeitszeit je Werkstücktyp */}
                       <div className="mt-3 rounded-xl border border-[#2A2F36] bg-[#111315] px-3.5 py-2.5 text-xs">
@@ -1610,7 +2018,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             )}
           </div>
 
-          {/* Workpiece Selection */}
+          {/* Workpiece Selection & Per-Order Material Adjustment */}
           <div>
             <label className="mb-1.5 block text-sm font-medium text-[#F4F5F6]">
               Werkstück
@@ -1620,26 +2028,20 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               onChange={(e) => {
                 const nextWsId = e.target.value;
                 setSelectedWerkstueckId(nextWsId);
-                if (editingOrder) {
-                  const savedMengen = snapshotLegacyDeductedMengen(db, editingOrder);
-                  const previewOrder: Auftrag = {
-                    ...editingOrder,
-                    werkstueckId: nextWsId,
-                    abgebuchteMengen: savedMengen,
-                  };
-                  const nextLinks = getWerkstueckMaterialList(db, nextWsId);
-                  const allSatisfied =
-                    nextLinks.length > 0 &&
-                    nextLinks.every(
-                      (m) =>
-                        getRemainingMaterialNeedForOrder(
-                          previewOrder,
-                          m.material.id,
-                          m.mengeProWerkstueck
-                        ) === 0
-                    );
-                  setActiveOrderMatDeducted(allSatisfied);
-                  setActiveOrderAdjustPhysical(false);
+                const wsLinks = getWerkstueckMaterialList(db, nextWsId).map((l) => ({
+                  materialId: l.material.id,
+                  menge: l.mengeProWerkstueck,
+                }));
+                setHasCustomMaterials(false);
+                setOrderMaterialRows(wsLinks);
+                syncDeductedFlagsForMaterialSelection(nextWsId, false, wsLinks);
+                if (!editingOrder) {
+                  const nextSuggestion = calculateSuggestedWorkpiecePrice(
+                    workpieceMap.get(nextWsId),
+                    orderYear
+                  );
+                  setOrderPriceInput(formatPriceInput(nextSuggestion.suggestedPrice));
+                  setOrderPriceManuallyEdited(false);
                 }
               }}
               className="min-h-[48px] w-full rounded-xl border border-[#2A2F36] bg-[#111315] px-3.5 text-sm text-[#F4F5F6] focus:border-[#E59A38] focus:outline-none"
@@ -1651,25 +2053,206 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               ))}
             </select>
             {selectedWerkstueckId && (
-              <p className="mt-1.5 font-mono text-xs text-[#A0A8B0]">
-                Materialbedarf:{' '}
-                {getWerkstueckMaterialList(db, selectedWerkstueckId)
-                  .map(
-                    (m) =>
-                      `${m.mengeProWerkstueck} ${m.material.einheit} ${m.material.name}`
-                  )
-                  .join(', ') || 'Keine Zuordnung'}
-                {calculateWorkpieceMaterialCost(db, selectedWerkstueckId) > 0
-                  ? ` · Materialkosten: ${formatCurrencyEur(
-                      calculateWorkpieceMaterialCost(db, selectedWerkstueckId)
-                    )}`
-                  : ''}
-              </p>
+              <div className="mt-2 rounded-xl border border-[#2A2F36] bg-[#111315] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-medium text-[#F4F5F6]">
+                        Material für diesen Auftrag
+                      </span>
+                      {hasCustomMaterials && (
+                        <span className="text-[11px] font-semibold text-[#E59A38]">
+                          · Individuell angepasst
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 font-mono text-xs text-[#A0A8B0]">
+                      {editOrderMaterialPreview.selectedLinks
+                        .map(
+                          (m) =>
+                            `${m.mengeProWerkstueck} ${m.material.einheit} ${m.material.name}`
+                        )
+                        .join(', ') || 'Kein Material zugeordnet'}
+                      {editOrderMaterialPreview.listCost > 0
+                        ? ` · Materialkosten: ${formatCurrencyEur(
+                            editOrderMaterialPreview.listCost
+                          )}`
+                        : ''}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!showMaterialEditor && !hasCustomMaterials) {
+                        const baseRows = getWerkstueckMaterialList(
+                          db,
+                          selectedWerkstueckId
+                        ).map((l) => ({
+                          materialId: l.material.id,
+                          menge: l.mengeProWerkstueck,
+                        }));
+                        setOrderMaterialRows(baseRows);
+                      }
+                      setShowMaterialEditor((v) => !v);
+                    }}
+                    className="min-h-[36px] shrink-0 rounded-lg border border-[#2A2F36] bg-[#22262B] px-3 text-xs font-semibold text-[#E59A38] hover:border-[#E59A38]/50"
+                  >
+                    {showMaterialEditor ? 'Fertig' : 'Material anpassen'}
+                  </button>
+                </div>
+
+                {showMaterialEditor && (
+                  <div className="mt-3 space-y-2 border-t border-[#2A2F36] pt-3">
+                    {orderMaterialRows.length === 0 ? (
+                      <p className="text-xs text-[#6C747E]">
+                        Kein Material für diesen Auftrag hinterlegt.
+                      </p>
+                    ) : (
+                      orderMaterialRows.map((row, idx) => {
+                        const matObj = materialMap.get(row.materialId);
+                        return (
+                          <div
+                            key={`${row.materialId}_${idx}`}
+                            className="flex flex-wrap items-center gap-2"
+                          >
+                            <select
+                              value={row.materialId}
+                              onChange={(e) => {
+                                const nextRows = orderMaterialRows.map((r, i) =>
+                                  i === idx ? { ...r, materialId: e.target.value } : r
+                                );
+                                setHasCustomMaterials(true);
+                                setOrderMaterialRows(nextRows);
+                                syncDeductedFlagsForMaterialSelection(
+                                  selectedWerkstueckId,
+                                  true,
+                                  nextRows
+                                );
+                              }}
+                              className="min-h-[42px] min-w-[140px] flex-1 rounded-lg border border-[#2A2F36] bg-[#1A1D21] px-2.5 text-xs text-[#F4F5F6] focus:border-[#E59A38] focus:outline-none"
+                            >
+                              {db.materialien.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.name} ({m.einheit})
+                                </option>
+                              ))}
+                            </select>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="number"
+                                min={0.01}
+                                step="any"
+                                value={row.menge || ''}
+                                onChange={(e) => {
+                                  const nextQty = Math.max(0, Number(e.target.value) || 0);
+                                  const nextRows = orderMaterialRows.map((r, i) =>
+                                    i === idx ? { ...r, menge: nextQty } : r
+                                  );
+                                  setHasCustomMaterials(true);
+                                  setOrderMaterialRows(nextRows);
+                                  syncDeductedFlagsForMaterialSelection(
+                                    selectedWerkstueckId,
+                                    true,
+                                    nextRows
+                                  );
+                                }}
+                                aria-label="Menge für Auftrag"
+                                className="min-h-[42px] w-20 rounded-lg border border-[#2A2F36] bg-[#1A1D21] px-2.5 text-right font-mono text-xs text-[#F4F5F6] focus:border-[#E59A38] focus:outline-none"
+                              />
+                              <span className="w-8 font-mono text-xs text-[#A0A8B0]">
+                                {matObj?.einheit ?? 'Stk.'}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextRows = orderMaterialRows.filter(
+                                  (_, i) => i !== idx
+                                );
+                                setHasCustomMaterials(true);
+                                setOrderMaterialRows(nextRows);
+                                syncDeductedFlagsForMaterialSelection(
+                                  selectedWerkstueckId,
+                                  true,
+                                  nextRows
+                                );
+                              }}
+                              aria-label="Materialposition entfernen"
+                              className="flex min-h-[42px] min-w-[42px] items-center justify-center rounded-lg border border-[#2A2F36] bg-[#22262B] text-[#A0A8B0] hover:text-[#F87171]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={db.materialien.length === 0}
+                        onClick={() => {
+                          if (db.materialien.length === 0) return;
+                          const usedIds = new Set(
+                            orderMaterialRows.map((r) => r.materialId)
+                          );
+                          const unusedMat = db.materialien.find(
+                            (m) => !usedIds.has(m.id)
+                          );
+                          const nextMatId =
+                            unusedMat?.id ?? db.materialien[0].id;
+                          const nextRows = [
+                            ...orderMaterialRows,
+                            { materialId: nextMatId, menge: 1 },
+                          ];
+                          setHasCustomMaterials(true);
+                          setOrderMaterialRows(nextRows);
+                          syncDeductedFlagsForMaterialSelection(
+                            selectedWerkstueckId,
+                            true,
+                            nextRows
+                          );
+                        }}
+                        className="flex min-h-[38px] items-center gap-1 text-xs font-semibold text-[#E59A38] hover:underline disabled:opacity-40"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Material hinzufügen</span>
+                      </button>
+
+                      {hasCustomMaterials && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const stdRows = getWerkstueckMaterialList(
+                              db,
+                              selectedWerkstueckId
+                            ).map((l) => ({
+                              materialId: l.material.id,
+                              menge: l.mengeProWerkstueck,
+                            }));
+                            setHasCustomMaterials(false);
+                            setOrderMaterialRows(stdRows);
+                            syncDeductedFlagsForMaterialSelection(
+                              selectedWerkstueckId,
+                              false,
+                              stdRows
+                            );
+                          }}
+                          className="min-h-[38px] text-xs text-[#A0A8B0] hover:text-[#F4F5F6]"
+                        >
+                          Werkstück-Standard übernehmen
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
             {editingOrder &&
               editOrderMaterialPreview.alreadyDeductedItems.length > 0 &&
               !editOrderMaterialPreview.isFullyDeductedForSelected && (
-                <p className="mt-1 font-mono text-xs text-[#E59A38]">
+                <p className="mt-1.5 font-mono text-xs text-[#E59A38]">
                   Bereits entnommen:{' '}
                   {editOrderMaterialPreview.alreadyDeductedItems
                     .map(
@@ -1677,7 +2260,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         `${x.deducted} ${x.material.einheit} ${x.material.name}`
                     )
                     .join(', ')}{' '}
-                  · Noch offen:{' '}
+                  · Noch offen (wird reserviert / abgebucht):{' '}
                   {editOrderMaterialPreview.remainingItems
                     .filter((x) => x.remaining > 0)
                     .map(
@@ -1739,7 +2322,18 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               </label>
               <select
                 value={geplantesQuartal}
-                onChange={(e) => setGeplantesQuartal(e.target.value)}
+                onChange={(e) => {
+                  const nextQuarter = e.target.value;
+                  setGeplantesQuartal(nextQuarter);
+                  if (!editingOrder && !orderPriceManuallyEdited) {
+                    const nextYear = parseQuarter(nextQuarter).year;
+                    const nextSuggestion = calculateSuggestedWorkpiecePrice(
+                      workpieceMap.get(selectedWerkstueckId),
+                      nextYear
+                    );
+                    setOrderPriceInput(formatPriceInput(nextSuggestion.suggestedPrice));
+                  }
+                }}
                 className="min-h-[48px] w-full rounded-xl border border-[#2A2F36] bg-[#111315] px-3.5 font-mono text-sm text-[#F4F5F6] focus:border-[#E59A38] focus:outline-none"
               >
                 {quarterOptions.map((q) => (
@@ -1749,6 +2343,290 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 ))}
               </select>
             </div>
+          </div>
+
+          {/* Auftragspreis mit 3%-Inflationsvorschlag je Kalenderjahr */}
+          <div className="space-y-2.5 rounded-xl border border-[#2A2F36] bg-[#111315] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="text-sm font-medium text-[#F4F5F6]">
+                Auftragspreis (EUR)
+              </label>
+              {orderPriceSuggestion.suggestedPrice !== null &&
+                parsedOrderPricePreview !== orderPriceSuggestion.suggestedPrice && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOrderPriceInput(
+                        formatPriceInput(orderPriceSuggestion.suggestedPrice)
+                      );
+                      setOrderPriceManuallyEdited(false);
+                    }}
+                    className="text-xs font-semibold text-[#E59A38] hover:underline"
+                  >
+                    Vorschlag übernehmen (
+                    {formatCurrencyEur(orderPriceSuggestion.suggestedPrice)})
+                  </button>
+                )}
+            </div>
+
+            <input
+              type="number"
+              min={0}
+              step="0.01"
+              value={orderPriceInput}
+              onChange={(e) => {
+                setOrderPriceInput(e.target.value);
+                setOrderPriceManuallyEdited(true);
+              }}
+              placeholder={
+                orderPriceSuggestion.suggestedPrice !== null
+                  ? `Vorschlag ${orderYear}: ${orderPriceSuggestion.suggestedPrice}`
+                  : 'z. B. 12500'
+              }
+              className="min-h-[48px] w-full rounded-xl border border-[#2A2F36] bg-[#1A1D21] px-3.5 font-mono text-sm text-[#F4F5F6] placeholder:font-sans placeholder:text-[#6C747E] focus:border-[#E59A38] focus:outline-none"
+            />
+
+            {orderPriceSuggestion.suggestedPrice !== null &&
+            orderPriceSuggestion.basePrice !== null &&
+            orderPriceSuggestion.baseYear !== null ? (
+              <p className="font-mono text-xs text-[#A0A8B0]">
+                {orderPriceSuggestion.yearsElapsed > 0
+                  ? `Preisvorschlag ${orderYear}: ${formatCurrencyEur(
+                      orderPriceSuggestion.suggestedPrice
+                    )} (${orderPriceSuggestion.yearsElapsed} ${
+                      orderPriceSuggestion.yearsElapsed === 1 ? 'Jahr' : 'Jahre'
+                    } × +3 % ab ${orderPriceSuggestion.baseYear}: ${formatCurrencyEur(
+                      orderPriceSuggestion.basePrice
+                    )})`
+                  : `Ausgangspreis ${orderPriceSuggestion.baseYear}: ${formatCurrencyEur(
+                      orderPriceSuggestion.basePrice
+                    )} (nächstes Jahr +3 %: ${formatCurrencyEur(
+                      roundCurrency(orderPriceSuggestion.basePrice * 1.03)
+                    )})`}
+              </p>
+            ) : (
+              <p className="text-xs text-[#6C747E]">
+                Für dieses Werkstück ist noch kein Startpreis hinterlegt.
+              </p>
+            )}
+
+            {parsedOrderPricePreview !== undefined &&
+              parsedOrderPricePreview > 0 &&
+              (orderPriceSuggestion.baseYear === null ||
+                orderYear >= orderPriceSuggestion.baseYear) && (
+                <label className="flex cursor-pointer items-start gap-2.5 border-t border-[#2A2F36] pt-2.5 text-xs text-[#F4F5F6]">
+                  <input
+                    type="checkbox"
+                    checked={updateWorkpieceBasePrice}
+                    onChange={(e) => setUpdateWorkpieceBasePrice(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-[#2A2F36] bg-[#1A1D21] accent-[#E59A38]"
+                  />
+                  <span>
+                    Als neuen Ausgangspreis ({orderYear}) für zukünftige Aufträge übernehmen
+                    <span className="mt-0.5 block text-[11px] text-[#A0A8B0]">
+                      Bestehende Aufträge bleiben davon unberührt; ab {orderYear + 1} wird
+                      von {formatCurrencyEur(parsedOrderPricePreview)} (+3 %) gerechnet.
+                    </span>
+                  </span>
+                </label>
+              )}
+          </div>
+
+          {/* Land für Kleinunternehmerregelung */}
+          <div>
+            <label className="mb-1.5 block text-sm font-medium text-[#F4F5F6]">
+              Land (für EU-Kleinunternehmergrenze)
+            </label>
+            <select
+              value={orderLand}
+              onChange={(e) => setOrderLand(e.target.value)}
+              className="min-h-[48px] w-full rounded-xl border border-[#2A2F36] bg-[#111315] px-3.5 text-sm text-[#F4F5F6] focus:border-[#E59A38] focus:outline-none"
+            >
+              {COUNTRY_OPTIONS.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.name} ({c.code})
+                </option>
+              ))}
+            </select>
+            <p className="mt-1 text-[11px] text-[#A0A8B0]">
+              Standard: Deutschland (DE · 25.000 €-Grenze). Abweichende EU-Länder werden
+              in der EÜR separat gegen ihre jeweilige Landesgrenze gerechnet.
+            </p>
+          </div>
+
+          {/* Zahlungseingänge (für EÜR nach Zuflussprinzip) */}
+          <div className="space-y-2.5 rounded-xl border border-[#2A2F36] bg-[#111315] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm font-medium text-[#F4F5F6]">
+                Zahlungseingänge (für EÜR)
+              </span>
+              {(() => {
+                const paid = roundCurrency(
+                  orderZahlungen.reduce((s, z) => s + z.betrag, 0)
+                );
+                const totalPrice = parsedOrderPricePreview ?? 0;
+                const openRest = roundCurrency(Math.max(0, totalPrice - paid));
+                return (
+                  <span className="font-mono text-xs text-[#A0A8B0]">
+                    Bezahlt:{' '}
+                    <strong className="text-[#34D399]">
+                      {formatCurrencyEur(paid)}
+                    </strong>
+                    {totalPrice > 0 && openRest > 0
+                      ? ` · Offen: ${formatCurrencyEur(openRest)}`
+                      : ''}
+                  </span>
+                );
+              })()}
+            </div>
+
+            {orderZahlungen.length > 0 && (
+              <div className="divide-y divide-[#2A2F36] rounded-lg border border-[#2A2F36] bg-[#1A1D21]">
+                {orderZahlungen.map((z) => (
+                  <div
+                    key={z.id}
+                    className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono text-[#A0A8B0]">
+                        {formatGermanDate(z.datum)}
+                      </span>
+                      <span className="mx-1.5 text-[#6C747E]">·</span>
+                      <span className="font-medium text-[#F4F5F6]">
+                        {ZAHLUNG_ART_LABELS[z.art]}
+                      </span>
+                      {z.notiz && (
+                        <span className="text-[#A0A8B0]"> · {z.notiz}</span>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="font-mono font-semibold text-[#34D399]">
+                        {formatCurrencyEur(z.betrag)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOrderZahlungen((prev) =>
+                            prev.filter((item) => item.id !== z.id)
+                          )
+                        }
+                        aria-label="Zahlung entfernen"
+                        className="text-[#A0A8B0] hover:text-[#F87171]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-12 sm:items-end">
+              <div className="sm:col-span-4">
+                <label className="mb-1 block text-[11px] text-[#A0A8B0]">
+                  Zahlungsdatum
+                </label>
+                <input
+                  type="date"
+                  value={newPayDatum}
+                  onChange={(e) => setNewPayDatum(e.target.value)}
+                  className="min-h-[40px] w-full rounded-lg border border-[#2A2F36] bg-[#1A1D21] px-2 font-mono text-xs text-[#F4F5F6] focus:border-[#E59A38] focus:outline-none"
+                />
+              </div>
+              <div className="sm:col-span-4">
+                <label className="mb-1 block text-[11px] text-[#A0A8B0]">Art</label>
+                <select
+                  value={newPayArt}
+                  onChange={(e) =>
+                    setNewPayArt(e.target.value as AuftragZahlung['art'])
+                  }
+                  className="min-h-[40px] w-full rounded-lg border border-[#2A2F36] bg-[#1A1D21] px-2 text-xs text-[#F4F5F6] focus:border-[#E59A38] focus:outline-none"
+                >
+                  <option value="anzahlung">Anzahlung</option>
+                  <option value="teilzahlung">Teilzahlung</option>
+                  <option value="schlusszahlung">Schlusszahlung</option>
+                </select>
+              </div>
+              <div className="sm:col-span-4">
+                <label className="mb-1 block text-[11px] text-[#A0A8B0]">
+                  Betrag (EUR)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={newPayBetrag}
+                  onChange={(e) => setNewPayBetrag(e.target.value)}
+                  placeholder="z. B. 2500"
+                  className="min-h-[40px] w-full rounded-lg border border-[#2A2F36] bg-[#1A1D21] px-2.5 font-mono text-xs text-[#F4F5F6] focus:border-[#E59A38] focus:outline-none"
+                />
+              </div>
+              <div className="sm:col-span-8">
+                <input
+                  type="text"
+                  value={newPayNotiz}
+                  onChange={(e) => setNewPayNotiz(e.target.value)}
+                  placeholder="Notiz zur Zahlung (optional, z. B. Überweisung)"
+                  className="min-h-[40px] w-full rounded-lg border border-[#2A2F36] bg-[#1A1D21] px-2.5 text-xs text-[#F4F5F6] placeholder:text-[#6C747E] focus:border-[#E59A38] focus:outline-none"
+                />
+              </div>
+              <div className="sm:col-span-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const amt = Number(newPayBetrag.trim().replace(',', '.'));
+                    if (!Number.isFinite(amt) || amt <= 0) return;
+                    setOrderZahlungen((prev) => [
+                      ...prev,
+                      {
+                        id: createId('pay'),
+                        datum: newPayDatum || getTodayIsoDate(),
+                        betrag: roundCurrency(amt),
+                        art: newPayArt,
+                        notiz: newPayNotiz.trim() || undefined,
+                      },
+                    ]);
+                    setNewPayBetrag('');
+                    setNewPayNotiz('');
+                    setNewPayArt('schlusszahlung');
+                  }}
+                  className="min-h-[40px] w-full rounded-lg border border-[#34D399]/40 bg-[#34D399]/10 px-2.5 text-xs font-semibold text-[#34D399] hover:bg-[#34D399]/20"
+                >
+                  + Zahlung buchen
+                </button>
+              </div>
+            </div>
+
+            {(() => {
+              const paid = roundCurrency(
+                orderZahlungen.reduce((s, z) => s + z.betrag, 0)
+              );
+              const totalPrice = parsedOrderPricePreview ?? 0;
+              const openRest = roundCurrency(Math.max(0, totalPrice - paid));
+              if (openRest <= 0) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOrderZahlungen((prev) => [
+                      ...prev,
+                      {
+                        id: createId('pay'),
+                        datum: getTodayIsoDate(),
+                        betrag: openRest,
+                        art: paid === 0 ? 'schlusszahlung' : 'schlusszahlung',
+                        notiz: paid === 0 ? 'Gesamtbetrag' : 'Restzahlung',
+                      },
+                    ]);
+                    setNewPayBetrag('');
+                  }}
+                  className="text-xs font-semibold text-[#E59A38] hover:underline"
+                >
+                  + {paid === 0 ? 'Gesamtbetrag' : 'Restbetrag'} (
+                  {formatCurrencyEur(openRest)}) heute als bezahlt erfassen
+                </button>
+              );
+            })()}
           </div>
 
           {/* Quarter Conflict Warning */}
@@ -1981,6 +2859,33 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             </div>
           )}
 
+          {/* Excess Material Restock Control (when reducing/removing already deducted material) */}
+          {editingOrder &&
+            orderStatus !== 'storniert' &&
+            editOrderMaterialPreview.excessItems.length > 0 && (
+              <label className="flex min-h-[44px] cursor-pointer items-start gap-3 rounded-xl border border-[#FBBF24]/40 bg-[#FBBF24]/10 p-3.5 text-xs text-[#F4F5F6]">
+                <input
+                  type="checkbox"
+                  checked={restockExcessOnSave}
+                  onChange={(e) => setRestockExcessOnSave(e.target.checked)}
+                  className="mt-0.5 h-5 w-5 rounded border-[#2A2F36] bg-[#111315] accent-[#E59A38]"
+                />
+                <span>
+                  <strong className="block text-sm font-semibold text-[#FBBF24]">
+                    Überzählig entnommenes Material wieder zurückbuchen
+                  </strong>
+                  <span className="mt-0.5 block font-mono text-[#A0A8B0]">
+                    {editOrderMaterialPreview.excessItems
+                      .map(
+                        (x) =>
+                          `+${x.excessQty} ${x.material.einheit} ${x.material.name}`
+                      )
+                      .join(' · ')}
+                  </span>
+                </span>
+              </label>
+            )}
+
           {/* Material Deduction / Restock Control */}
           {editingOrder &&
             (orderStatus === 'offen' ||
@@ -2071,7 +2976,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             )}
 
           {orderStatus === 'abgeschlossen' &&
-            !editOrderMaterialPreview.isFullyDeductedForSelected && (
+            editOrderMaterialPreview.remainingItems.some((m) => m.remaining > 0) && (
               <label className="flex min-h-[44px] cursor-pointer items-start gap-3 rounded-xl border border-[#E59A38]/40 bg-[#E59A38]/10 p-3.5 text-xs text-[#F4F5F6]">
                 <input
                   type="checkbox"
@@ -2090,13 +2995,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         (m) =>
                           `−${m.remaining} ${m.material.einheit} ${m.material.name}`
                       )
-                      .join(' · ') || 'Alle benötigten Materialien bereits abgebucht'}
+                      .join(' · ')}
                   </span>
                 </span>
               </label>
             )}
 
           {orderStatus === 'abgeschlossen' &&
+            editOrderMaterialPreview.selectedLinks.length > 0 &&
             editOrderMaterialPreview.isFullyDeductedForSelected && (
               <p className="rounded-xl border border-[#34D399]/30 bg-[#34D399]/10 px-3.5 py-2.5 text-xs text-[#34D399]">
                 Material wurde für diesen Auftrag bereits vom Lagerbestand abgebucht.
@@ -2328,7 +3234,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                 <span>
                   Restliches Material automatisch vom physischen Lagerbestand abbuchen
                   <span className="mt-1 block font-mono text-xs text-[#A0A8B0]">
-                    {getWerkstueckMaterialList(db, completeTarget.werkstueckId)
+                    {getOrderMaterialList(db, completeTarget)
                       .map((m) => ({
                         ...m,
                         rem: getRemainingMaterialNeedForOrder(
@@ -2404,6 +3310,50 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               placeholder="z. B. Konzertcembalo oder Spinett"
               className="min-h-[48px] w-full rounded-xl border border-[#2A2F36] bg-[#111315] px-3.5 text-sm text-[#F4F5F6] placeholder:text-[#6C747E] focus:border-[#E59A38] focus:outline-none"
             />
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1.5 block text-sm font-medium text-[#F4F5F6]">
+                {editingWs
+                  ? 'Ausgangspreis (EUR, optional)'
+                  : 'Startpreis (EUR, optional)'}
+              </label>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={wsBasispreis}
+                onChange={(e) => setWsBasispreis(e.target.value)}
+                placeholder="z. B. 12000"
+                className="min-h-[48px] w-full rounded-xl border border-[#2A2F36] bg-[#111315] px-3.5 font-mono text-sm text-[#F4F5F6] placeholder:font-sans placeholder:text-[#6C747E] focus:border-[#E59A38] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-sm font-medium text-[#F4F5F6]">
+                Preis-Kalenderjahr
+              </label>
+              <input
+                type="number"
+                min={1900}
+                max={2200}
+                step={1}
+                value={wsBasispreisJahr}
+                onChange={(e) => setWsBasispreisJahr(e.target.value)}
+                className="min-h-[48px] w-full rounded-xl border border-[#2A2F36] bg-[#111315] px-3.5 font-mono text-sm text-[#F4F5F6] focus:border-[#E59A38] focus:outline-none"
+              />
+            </div>
+
+            <p className="sm:col-span-2 text-[11px] text-[#A0A8B0]">
+              {wsSheetPriceNextYearPreview
+                ? `Preisvorschlag im nächsten Kalenderjahr (${
+                    wsSheetPriceNextYearPreview.nextYear
+                  }, +3 % Inflation): ${formatCurrencyEur(
+                    wsSheetPriceNextYearPreview.nextPrice
+                  )}. Bestehende Aufträge bleiben unverändert.`
+                : 'Bei neuen Aufträgen wird ab dem Preis-Kalenderjahr jährlich +3 % Inflation vorgeschlagen. Bestehende Aufträge bleiben unberührt.'}
+            </p>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

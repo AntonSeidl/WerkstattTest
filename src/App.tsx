@@ -4,9 +4,11 @@ import {
   ClipboardList,
   LayoutDashboard,
   Lock,
+  Receipt,
   Shield,
   WifiOff,
 } from 'lucide-react';
+import { AccountingView } from './components/AccountingView';
 import { DashboardView } from './components/DashboardView';
 import { MaterialsView } from './components/MaterialsView';
 import { OrdersView } from './components/OrdersView';
@@ -18,7 +20,7 @@ import { useOnlineStatus } from './hooks/useOnlineStatus';
 import { hasVault, saveVaultPayload } from './storage/indexedDbVault';
 import type { Auftrag, Material, WorkshopDatabase } from './types/domain';
 
-type ActiveTab = 'dashboard' | 'orders' | 'materials' | 'vault';
+type ActiveTab = 'dashboard' | 'orders' | 'materials' | 'accounting' | 'vault';
 
 export default function App() {
   const [checkingVault, setCheckingVault] = useState(true);
@@ -171,12 +173,14 @@ export default function App() {
   const navItems: Array<{
     id: ActiveTab;
     label: string;
+    mobileLabel: string;
     Icon: React.FC<{ className?: string }>;
   }> = [
-    { id: 'dashboard', label: 'Übersicht', Icon: LayoutDashboard },
-    { id: 'orders', label: 'Aufträge', Icon: ClipboardList },
-    { id: 'materials', label: 'Material', Icon: Boxes },
-    { id: 'vault', label: 'Tresor', Icon: Shield },
+    { id: 'dashboard', label: 'Übersicht', mobileLabel: 'Übersicht', Icon: LayoutDashboard },
+    { id: 'orders', label: 'Aufträge', mobileLabel: 'Aufträge', Icon: ClipboardList },
+    { id: 'materials', label: 'Material', mobileLabel: 'Material', Icon: Boxes },
+    { id: 'accounting', label: 'EÜR & Belege', mobileLabel: 'EÜR', Icon: Receipt },
+    { id: 'vault', label: 'Tresor', mobileLabel: 'Tresor', Icon: Shield },
   ];
 
   return (
@@ -321,6 +325,21 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'accounting' && (
+            <AccountingView
+              db={db}
+              onUpdateDb={handleUpdateDb}
+              onOpenOrderDetail={(order) => {
+                setActiveTab('orders');
+                setExternalOrderReq({
+                  mode: 'edit',
+                  order,
+                  nonce: Date.now(),
+                });
+              }}
+            />
+          )}
+
           {activeTab === 'vault' && (
             <VaultSettingsView
               db={db}
@@ -338,8 +357,8 @@ export default function App() {
         aria-label="Mobile Navigation"
         className="fixed bottom-0 left-0 right-0 z-40 border-t border-[#2A2F36] bg-[#16181C]/95 backdrop-blur-md pb-safe lg:hidden"
       >
-        <div className="grid h-[52px] grid-cols-4 items-center">
-          {navItems.map(({ id, label, Icon }) => {
+        <div className="grid h-[52px] grid-cols-5 items-center">
+          {navItems.map(({ id, mobileLabel, Icon }) => {
             const active = activeTab === id;
             return (
               <button
@@ -351,7 +370,7 @@ export default function App() {
                 }`}
               >
                 <Icon className="h-[18px] w-[18px]" />
-                <span className="text-[11px] font-medium leading-none">{label}</span>
+                <span className="text-[11px] font-medium leading-none">{mobileLabel}</span>
               </button>
             );
           })}

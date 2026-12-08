@@ -14,6 +14,9 @@ import {
 } from '../crypto/vaultCrypto';
 import {
   downloadEncryptedBackupFile,
+  exportBelegeCsv,
+  exportCountryLimitsCsv,
+  exportEuerCsv,
   exportMaterialsCsv,
   exportOrdersCsv,
 } from '../domain/exportCsv';
@@ -246,11 +249,11 @@ export const VaultSettingsView: React.FC<VaultSettingsViewProps> = ({
               Hinweis zum Datenschutz: CSV-Dateien werden unverschlüsselt gespeichert,
               damit sie direkt in Tabellenprogrammen geöffnet werden können.
             </p>
-            <div className="flex flex-col gap-2 sm:flex-row">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <button
                 type="button"
                 onClick={() => exportOrdersCsv(db)}
-                className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl border border-[#2A2F36] bg-[#22262B] px-3 text-xs font-semibold text-[#F4F5F6] hover:border-[#3A4049]"
+                className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-[#2A2F36] bg-[#22262B] px-3 text-xs font-semibold text-[#F4F5F6] hover:border-[#3A4049]"
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>Auftragsbuch (.csv)</span>
@@ -258,10 +261,36 @@ export const VaultSettingsView: React.FC<VaultSettingsViewProps> = ({
               <button
                 type="button"
                 onClick={() => exportMaterialsCsv(db)}
-                className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl border border-[#2A2F36] bg-[#22262B] px-3 text-xs font-semibold text-[#F4F5F6] hover:border-[#3A4049]"
+                className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-[#2A2F36] bg-[#22262B] px-3 text-xs font-semibold text-[#F4F5F6] hover:border-[#3A4049]"
               >
                 <Download className="h-3.5 w-3.5" />
                 <span>Materialbestand (.csv)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  exportEuerCsv(db, { year: new Date().getFullYear() })
+                }
+                className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-[#2A2F36] bg-[#22262B] px-3 text-xs font-semibold text-[#F4F5F6] hover:border-[#3A4049]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>EÜR {new Date().getFullYear()} (.csv)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => exportCountryLimitsCsv(db, new Date().getFullYear())}
+                className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-[#2A2F36] bg-[#22262B] px-3 text-xs font-semibold text-[#F4F5F6] hover:border-[#3A4049]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Ländergrenzen (.csv)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => exportBelegeCsv(db)}
+                className="sm:col-span-2 flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-[#2A2F36] bg-[#22262B] px-3 text-xs font-semibold text-[#F4F5F6] hover:border-[#3A4049]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Manuelle Belege (.csv)</span>
               </button>
             </div>
           </div>

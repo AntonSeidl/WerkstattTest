@@ -1,7 +1,19 @@
 import {
+  DEFAULT_COUNTRY_CODE,
+  EU_TOTAL_CROSS_BORDER_LIMIT_EUR,
+  getCountryConfig,
+  getCountryLimitEur,
+  getCountryName,
+  normalizeCountryCode,
+} from './countries';
+import {
   CURRENT_SCHEMA_VERSION,
   type Auftrag,
   type AuftragPause,
+  type AuftragZahlung,
+  type BelegAnhang,
+  type BelegKategorie,
+  type BelegTyp,
   type Lagerbewegung,
   type LagerbewegungGrund,
   type Material,
@@ -366,6 +378,84 @@ export function calculateWorkpieceMaterialCost(
   return roundCurrency(total);
 }
 
+export function calculateOrderMaterialListCost(
+  db: WorkshopDatabase,
+  order: Auftrag
+): number {
+  const links = getOrderMaterialList(db, order);
+  let total = 0;
+  for (const link of links) {
+    const unitPrice = Math.max(0, link.material.einkaufspreisProEinheit ?? 0);
+    total += link.mengeProWerkstueck * unitPrice;
+  }
+  return roundCurrency(total);
+}
+
+export const DEFAULT_PRICE_INFLATION_RATE = 0.03;
+
+export function getDateCalendarYear(isoDate?: string): number {
+  if (isoDate) {
+    const match = /^(\d{4})/.exec(isoDate.trim());
+    if (match) {
+      const year = Number(match[1]);
+      if (Number.isInteger(year) && year >= 1900 && year <= 2200) {
+        return year;
+      }
+    }
+  }
+  return new Date().getFullYear();
+}
+
+export interface WorkpiecePriceSuggestion {
+  suggestedPrice: number | null;
+  basePrice: number | null;
+  baseYear: number | null;
+  targetYear: number;
+  yearsElapsed: number;
+  inflationRate: number;
+}
+
+export function calculateSuggestedWorkpiecePrice(
+  werkstueck: Pick<Werkstueck, 'basispreis' | 'basispreisJahr' | 'erstelltAm'> | undefined,
+  targetYear = new Date().getFullYear(),
+  inflationRate = DEFAULT_PRICE_INFLATION_RATE
+): WorkpiecePriceSuggestion {
+  if (
+    !werkstueck ||
+    typeof werkstueck.basispreis !== 'number' ||
+    !Number.isFinite(werkstueck.basispreis) ||
+    werkstueck.basispreis <= 0
+  ) {
+    return {
+      suggestedPrice: null,
+      basePrice: null,
+      baseYear: null,
+      targetYear,
+      yearsElapsed: 0,
+      inflationRate,
+    };
+  }
+
+  const baseYear =
+    typeof werkstueck.basispreisJahr === 'number' &&
+    Number.isInteger(werkstueck.basispreisJahr)
+      ? werkstueck.basispreisJahr
+      : getDateCalendarYear(werkstueck.erstelltAm);
+  const yearsElapsed = Math.max(0, targetYear - baseYear);
+  const suggestedPrice = roundCurrency(
+    werkstueck.basispreis * Math.pow(1 + inflationRate, yearsElapsed)
+  );
+
+  return {
+    suggestedPrice,
+    basePrice: roundCurrency(werkstueck.basispreis),
+    baseYear,
+    targetYear,
+    yearsElapsed,
+    inflationRate,
+  };
+}
+
 export function calculateOrderMaterialCost(
   db: WorkshopDatabase,
   order: Auftrag
@@ -377,7 +467,7 @@ export function calculateOrderMaterialCost(
   ) {
     return roundCurrency(order.materialkostenSnapshot);
   }
-  return calculateWorkpieceMaterialCost(db, order.werkstueckId);
+  return calculateOrderMaterialListCost(db, order);
 }
 
 export function getDeductedQtyForOrder(
@@ -418,7 +508,7 @@ export function snapshotLegacyDeductedMengen(
   auftrag: Auftrag
 ): Record<string, number> {
   const result: Record<string, number> = { ...(auftrag.abgebuchteMengen ?? {}) };
-  const links = getWerkstueckMaterialList(db, auftrag.werkstueckId);
+  const links = getOrderMaterialList(db, auftrag);
   for (const link of links) {
     if (!Object.prototype.hasOwnProperty.call(result, link.material.id)) {
       if (
@@ -436,14 +526,12 @@ export function reconcileOrderMaterialFlags(
   db: WorkshopDatabase,
   auftrag: Auftrag
 ): Auftrag {
-  const links = getWerkstueckMaterialList(db, auftrag.werkstueckId);
-  const mengen = auftrag.abgebuchteMengen ?? {};
-  const hasAnyMengen = Object.values(mengen).some((v) => v > 0);
+  const links = getOrderMaterialList(db, auftrag);
 
   if (links.length === 0) {
     return {
       ...auftrag,
-      materialAbgebucht: hasAnyMengen ? false : auftrag.materialAbgebucht,
+      materialAbgebucht: false,
       abgebuchteMaterialIds: [],
     };
   }
@@ -479,7 +567,9 @@ export function calculateMaterialAvailability(
 
   for (const auftrag of db.auftraege) {
     if (!isOrderActive(auftrag)) continue;
-    const gesamtBedarf = stuecklisteByWerkstueck.get(auftrag.werkstueckId) ?? 0;
+    const orderLinks = getOrderMaterialList(db, auftrag);
+    const gesamtBedarf =
+      orderLinks.find((l) => l.material.id === material.id)?.mengeProWerkstueck ?? 0;
     if (gesamtBedarf <= 0) continue;
     const restBedarf = getRemainingMaterialNeedForOrder(
       auftrag,
@@ -551,6 +641,122 @@ export function getWerkstueckMaterialList(
   return result;
 }
 
+export function getOrderMaterialList(
+  db: WorkshopDatabase,
+  order: Pick<Auftrag, 'werkstueckId' | 'materialOverride'>
+): Array<{ material: Material; mengeProWerkstueck: number }> {
+  if (order.materialOverride !== undefined) {
+    const matMap = new Map(db.materialien.map((m) => [m.id, m]));
+    const merged = new Map<string, number>();
+    for (const item of order.materialOverride) {
+      if (item.materialId && item.menge > 0) {
+        merged.set(item.materialId, (merged.get(item.materialId) ?? 0) + item.menge);
+      }
+    }
+    const result: Array<{ material: Material; mengeProWerkstueck: number }> = [];
+    for (const [materialId, menge] of merged.entries()) {
+      const mat = matMap.get(materialId);
+      if (mat) {
+        result.push({ material: mat, mengeProWerkstueck: menge });
+      }
+    }
+    return result;
+  }
+  return getWerkstueckMaterialList(db, order.werkstueckId);
+}
+
+export interface OrderMaterialExcessItem {
+  material: Material;
+  deductedQty: number;
+  neededQty: number;
+  excessQty: number;
+}
+
+export function getOrderMaterialExcessDeductions(
+  db: WorkshopDatabase,
+  order: Auftrag
+): OrderMaterialExcessItem[] {
+  const savedMengen = snapshotLegacyDeductedMengen(db, order);
+  const currentLinks = getOrderMaterialList(db, order);
+  const neededByMat = new Map(
+    currentLinks.map((l) => [l.material.id, l.mengeProWerkstueck])
+  );
+  const matMap = new Map(db.materialien.map((m) => [m.id, m]));
+
+  const excessItems: OrderMaterialExcessItem[] = [];
+  for (const [matId, deductedQty] of Object.entries(savedMengen)) {
+    if (deductedQty <= 0) continue;
+    const neededQty = neededByMat.get(matId) ?? 0;
+    if (deductedQty > neededQty) {
+      const mat = matMap.get(matId);
+      if (mat) {
+        excessItems.push({
+          material: mat,
+          deductedQty,
+          neededQty,
+          excessQty: Math.round((deductedQty - neededQty) * 10000) / 10000,
+        });
+      }
+    }
+  }
+  return excessItems;
+}
+
+export function reconcileExcessOrderDeductions(
+  db: WorkshopDatabase,
+  orderId: string,
+  restockPhysicalStock: boolean
+): WorkshopDatabase {
+  const order = db.auftraege.find((a) => a.id === orderId);
+  if (!order) return db;
+
+  const excessItems = getOrderMaterialExcessDeductions(db, order);
+  if (excessItems.length === 0) return db;
+
+  const now = new Date().toISOString();
+  let nextDb = db;
+  const nextMengen: Record<string, number> = {
+    ...snapshotLegacyDeductedMengen(db, order),
+  };
+
+  for (const item of excessItems) {
+    if (restockPhysicalStock && item.excessQty > 0) {
+      nextDb = adjustMaterialStock(
+        nextDb,
+        item.material.id,
+        item.excessQty,
+        'storno_rueckbuchung',
+        `Materialanpassung Auftrag #${order.auftragsnummer}`,
+        order.id
+      );
+    }
+    if (item.neededQty > 0) {
+      nextMengen[item.material.id] = item.neededQty;
+    } else {
+      delete nextMengen[item.material.id];
+    }
+  }
+
+  return {
+    ...nextDb,
+    auftraege: nextDb.auftraege.map((a) => {
+      if (a.id !== orderId) return a;
+      const updated = reconcileOrderMaterialFlags(nextDb, {
+        ...a,
+        abgebuchteMengen: nextMengen,
+        aktualisiertAm: now,
+      });
+      if (updated.status === 'abgeschlossen') {
+        return {
+          ...updated,
+          materialkostenSnapshot: calculateOrderMaterialListCost(nextDb, updated),
+        };
+      }
+      return updated;
+    }),
+  };
+}
+
 export function getActiveOrdersInQuarter(
   db: WorkshopDatabase,
   quarter: string,
@@ -617,7 +823,7 @@ export function calculateOrderMaterialAllocations(
   const result = new Map<string, OrderMaterialAllocation>();
 
   for (const order of sortedActive) {
-    const links = getWerkstueckMaterialList(db, order.werkstueckId);
+    const links = getOrderMaterialList(db, order);
     if (links.length === 0) {
       result.set(order.id, {
         orderId: order.id,
@@ -722,7 +928,11 @@ export function adjustMaterialStock(
   grund: LagerbewegungGrund,
   notiz: string,
   referenzAuftragId?: string,
-  purchaseOptions?: { gesamtpreis?: number }
+  purchaseOptions?: {
+    gesamtpreis?: number;
+    belegDatum?: string;
+    belegAnhang?: BelegAnhang;
+  }
 ): WorkshopDatabase {
   if (delta === 0) return db;
   const now = new Date().toISOString();
@@ -767,6 +977,8 @@ export function adjustMaterialStock(
     grund,
     gesamtpreis: recordedTotalPrice,
     stueckpreis: recordedUnitPrice,
+    belegDatum: purchaseOptions?.belegDatum?.trim() || undefined,
+    belegAnhang: purchaseOptions?.belegAnhang,
     referenzAuftragId,
     zeitstempel: now,
     notiz: notiz.trim(),
@@ -832,7 +1044,7 @@ export function setOrderMaterialDeductedState(
   if (!order) return db;
 
   const now = new Date().toISOString();
-  const links = getWerkstueckMaterialList(db, order.werkstueckId);
+  const links = getOrderMaterialList(db, order);
   let nextDb = db;
 
   if (deducted) {
@@ -1016,36 +1228,34 @@ export function completeOrderWithStockDeduction(
 
   const now = new Date().toISOString();
   let nextDb = db;
-  const links = db.stuecklisten.filter(
-    (s) => s.werkstueckId === order.werkstueckId && s.mengeProWerkstueck > 0
-  );
+  const links = getOrderMaterialList(db, order);
   const prevMengen = snapshotLegacyDeductedMengen(db, order);
   const nextMengen: Record<string, number> = { ...prevMengen };
 
-  if (deductStock && !order.materialAbgebucht) {
+  if (deductStock) {
     for (const link of links) {
       const rem = getRemainingMaterialNeedForOrder(
         order,
-        link.materialId,
+        link.material.id,
         link.mengeProWerkstueck
       );
       if (rem <= 0) continue;
       nextDb = adjustMaterialStock(
         nextDb,
-        link.materialId,
+        link.material.id,
         -rem,
         'auftrag_abschluss',
         `Auftrag ${order.auftragsnummer} abgeschlossen`,
         order.id
       );
-      nextMengen[link.materialId] = Math.max(
-        nextMengen[link.materialId] ?? 0,
+      nextMengen[link.material.id] = Math.max(
+        nextMengen[link.material.id] ?? 0,
         link.mengeProWerkstueck
       );
     }
   }
 
-  const allIds = links.map((l) => l.materialId);
+  const allIds = links.map((l) => l.material.id);
   const abschlussDatum =
     options?.abschlussDatum || order.abschlussDatum || getTodayIsoDate();
   const arbeitsbeginnDatum =
@@ -1061,31 +1271,35 @@ export function completeOrderWithStockDeduction(
     })
     .filter((p): p is AuftragPause => p !== null);
 
-  const materialkostenSnapshot = calculateWorkpieceMaterialCost(
-    nextDb,
-    order.werkstueckId
-  );
+  const materialkostenSnapshot = calculateOrderMaterialListCost(nextDb, order);
 
   return {
     ...nextDb,
-    auftraege: nextDb.auftraege.map((a) =>
-      a.id === orderId
-        ? {
-            ...a,
-            status: 'abgeschlossen',
-            arbeitsbeginnDatum,
-            abschlussDatum,
-            pausen: closedPausen,
-            materialkostenSnapshot,
-            materialAbgebucht: a.materialAbgebucht || deductStock,
-            abgebuchteMaterialIds:
-              a.materialAbgebucht || deductStock ? allIds : a.abgebuchteMaterialIds,
-            abgebuchteMengen:
-              a.materialAbgebucht || deductStock ? nextMengen : prevMengen,
-            aktualisiertAm: now,
-          }
-        : a
-    ),
+    auftraege: nextDb.auftraege.map((a) => {
+      if (a.id !== orderId) return a;
+      const updated = reconcileOrderMaterialFlags(nextDb, {
+        ...a,
+        status: 'abgeschlossen',
+        arbeitsbeginnDatum,
+        abschlussDatum,
+        pausen: closedPausen,
+        materialkostenSnapshot,
+        abgebuchteMengen: deductStock ? nextMengen : prevMengen,
+        aktualisiertAm: now,
+      });
+      if (!deductStock && !a.materialAbgebucht) {
+        return {
+          ...updated,
+          materialAbgebucht: false,
+          abgebuchteMaterialIds: updated.abgebuchteMaterialIds,
+        };
+      }
+      return {
+        ...updated,
+        abgebuchteMaterialIds:
+          deductStock && links.length > 0 ? allIds : updated.abgebuchteMaterialIds,
+      };
+    }),
   };
 }
 
@@ -1233,10 +1447,462 @@ export function createStarterDatabase(
     kunden: [],
     auftraege: [],
     lagerbewegungen,
+    belege: [],
     settings: {
       autoLockMinutes: 5,
       planungsModus: 'quartal',
       woechentlicheArbeitsstunden: 40,
+      kleinunternehmerLimits: {},
     },
+  };
+}
+
+export const BELEG_KATEGORIE_LABELS: Record<BelegKategorie, string> = {
+  material: 'Material & Rohstoffe',
+  werkzeug: 'Werkzeug & Maschinen',
+  werkstatt_miete: 'Werkstatt / Miete',
+  energie_nebenkosten: 'Strom, Heizung & Nebenkosten',
+  versand_verpackung: 'Versand & Verpackung',
+  beratung_versicherung: 'Versicherung, Gebühren & Beratung',
+  sonstige_ausgabe: 'Sonstige Betriebsausgabe',
+  auftrag_einnahme: 'Auftragszahlung',
+  sonstige_einnahme: 'Sonstige Einnahme',
+};
+
+export const ZAHLUNG_ART_LABELS: Record<AuftragZahlung['art'], string> = {
+  anzahlung: 'Anzahlung',
+  teilzahlung: 'Teilzahlung',
+  schlusszahlung: 'Schlusszahlung',
+};
+
+export function getQuarterFromIsoDate(isoDate?: string): string {
+  if (isoDate) {
+    const match = /^(\d{4})-(\d{2})/.exec(isoDate.trim());
+    if (match) {
+      const year = Number(match[1]);
+      const month = Number(match[2]);
+      if (Number.isInteger(year) && month >= 1 && month <= 12) {
+        const q = Math.floor((month - 1) / 3) + 1;
+        return `${year}-Q${q}`;
+      }
+    }
+  }
+  return getCurrentQuarter();
+}
+
+export function getOrderPaidTotal(order: Pick<Auftrag, 'zahlungen'>): number {
+  let sum = 0;
+  for (const z of order.zahlungen ?? []) {
+    if (typeof z.betrag === 'number' && Number.isFinite(z.betrag) && z.betrag > 0) {
+      sum += z.betrag;
+    }
+  }
+  return roundCurrency(sum);
+}
+
+export type EuerQuelle = 'auftrag_zahlung' | 'material_einkauf' | 'beleg';
+
+export interface EuerBuchung {
+  id: string;
+  quelle: EuerQuelle;
+  typ: BelegTyp;
+  datum: string; // YYYY-MM-DD
+  quartal: string; // YYYY-Q1..Q4
+  jahr: number;
+  kategorie: BelegKategorie;
+  kategorieLabel: string;
+  bezeichnung: string;
+  belegnummer?: string;
+  land: string;
+  landName: string;
+  betrag: number;
+  notiz: string;
+  hasAttachment: boolean;
+  attachment?: BelegAnhang;
+  sourceOrderId?: string;
+  sourceMovementId?: string;
+  sourceBelegId?: string;
+}
+
+export interface EuerQuarterSummary {
+  quartal: string;
+  einnahmen: number;
+  ausgaben: number;
+  ueberschuss: number;
+  anzahlBuchungen: number;
+}
+
+export interface EuerReport {
+  selectedYear: number;
+  selectedQuarter?: string;
+  availableYears: number[];
+  allEntriesCount: number;
+  entries: EuerBuchung[];
+  einnahmenSumme: number;
+  ausgabenSumme: number;
+  ueberschuss: number;
+  einnahmenCount: number;
+  ausgabenCount: number;
+  quarterlySummary: EuerQuarterSummary[];
+  ordersWithUnpaidBalance: Array<{
+    order: Auftrag;
+    paidTotal: number;
+    openAmount: number;
+  }>;
+}
+
+export function buildAllEuerEntries(db: WorkshopDatabase): EuerBuchung[] {
+  const customerMap = new Map(db.kunden.map((k) => [k.id, k]));
+  const workpieceMap = new Map(db.werkstuecke.map((w) => [w.id, w]));
+  const materialMap = new Map(db.materialien.map((m) => [m.id, m]));
+  const orderMap = new Map(db.auftraege.map((a) => [a.id, a]));
+  const entries: EuerBuchung[] = [];
+
+  // 1. Auftragszahlungen (tatsächlicher Zufluss)
+  for (const order of db.auftraege) {
+    const land = normalizeCountryCode(order.land);
+    const landName = getCountryName(land);
+    const kunde = customerMap.get(order.kundeId);
+    const ws = workpieceMap.get(order.werkstueckId);
+    for (const z of order.zahlungen ?? []) {
+      if (!z.datum || typeof z.betrag !== 'number' || z.betrag <= 0) continue;
+      const quartal = getQuarterFromIsoDate(z.datum);
+      entries.push({
+        id: `az_${order.id}_${z.id}`,
+        quelle: 'auftrag_zahlung',
+        typ: 'einnahme',
+        datum: z.datum,
+        quartal,
+        jahr: getDateCalendarYear(z.datum),
+        kategorie: 'auftrag_einnahme',
+        kategorieLabel: BELEG_KATEGORIE_LABELS.auftrag_einnahme,
+        bezeichnung: `${ZAHLUNG_ART_LABELS[z.art]} · #${order.auftragsnummer} ${
+          ws?.bezeichnung ?? 'Werkstück'
+        }${kunde ? ` (${kunde.name})` : ''}`,
+        belegnummer: order.auftragsnummer,
+        land,
+        landName,
+        betrag: roundCurrency(z.betrag),
+        notiz: z.notiz ?? '',
+        hasAttachment: false,
+        sourceOrderId: order.id,
+      });
+    }
+  }
+
+  // 2. Materialeinkäufe aus Lagerbewegungen (tatsächlicher Abfluss)
+  for (const mov of db.lagerbewegungen) {
+    if (
+      mov.grund !== 'einkauf' ||
+      mov.delta <= 0 ||
+      typeof mov.gesamtpreis !== 'number' ||
+      !Number.isFinite(mov.gesamtpreis) ||
+      mov.gesamtpreis <= 0
+    ) {
+      continue;
+    }
+    const datum = mov.belegDatum || mov.zeitstempel.slice(0, 10);
+    const quartal = getQuarterFromIsoDate(datum);
+    const mat = materialMap.get(mov.materialId);
+    const land = DEFAULT_COUNTRY_CODE;
+    entries.push({
+      id: `mov_${mov.id}`,
+      quelle: 'material_einkauf',
+      typ: 'ausgabe',
+      datum,
+      quartal,
+      jahr: getDateCalendarYear(datum),
+      kategorie: 'material',
+      kategorieLabel: BELEG_KATEGORIE_LABELS.material,
+      bezeichnung: mat
+        ? `Wareneingang: ${mov.delta} ${mat.einheit} ${mat.name}`
+        : `Wareneingang Material`,
+      land,
+      landName: getCountryName(land),
+      betrag: roundCurrency(mov.gesamtpreis),
+      notiz: mov.notiz || '',
+      hasAttachment: Boolean(mov.belegAnhang),
+      attachment: mov.belegAnhang,
+      sourceMovementId: mov.id,
+    });
+  }
+
+  // 3. Manuelle Belege & Rechnungen
+  for (const beleg of db.belege ?? []) {
+    const datum = beleg.datum;
+    const quartal = getQuarterFromIsoDate(datum);
+    const land = normalizeCountryCode(beleg.land);
+    const linkedOrder = beleg.auftragId ? orderMap.get(beleg.auftragId) : undefined;
+    entries.push({
+      id: `bel_${beleg.id}`,
+      quelle: 'beleg',
+      typ: beleg.typ,
+      datum,
+      quartal,
+      jahr: getDateCalendarYear(datum),
+      kategorie: beleg.kategorie,
+      kategorieLabel: BELEG_KATEGORIE_LABELS[beleg.kategorie] ?? beleg.kategorie,
+      bezeichnung:
+        beleg.bezeichnung.trim() ||
+        (linkedOrder
+          ? `Beleg zu Auftrag #${linkedOrder.auftragsnummer}`
+          : BELEG_KATEGORIE_LABELS[beleg.kategorie]),
+      belegnummer: beleg.belegnummer,
+      land,
+      landName: getCountryName(land),
+      betrag: roundCurrency(beleg.betrag),
+      notiz: beleg.notiz,
+      hasAttachment: Boolean(beleg.anhang),
+      attachment: beleg.anhang,
+      sourceOrderId: beleg.auftragId,
+      sourceBelegId: beleg.id,
+    });
+  }
+
+  entries.sort((a, b) => b.datum.localeCompare(a.datum));
+  return entries;
+}
+
+export function calculateEuerReport(
+  db: WorkshopDatabase,
+  options?: { year?: number; quarter?: string }
+): EuerReport {
+  const currentYear = new Date().getFullYear();
+  const selectedYear = options?.year ?? currentYear;
+  const selectedQuarter = options?.quarter;
+
+  const allEntries = buildAllEuerEntries(db);
+
+  const yearSet = new Set<number>([currentYear, selectedYear]);
+  for (const e of allEntries) {
+    yearSet.add(e.jahr);
+  }
+  for (const o of db.auftraege) {
+    yearSet.add(parseQuarter(o.geplantesQuartal).year);
+  }
+  const availableYears = Array.from(yearSet).sort((a, b) => b - a);
+
+  const yearEntries = allEntries.filter((e) => e.jahr === selectedYear);
+  const quarterlySummary: EuerQuarterSummary[] = [1, 2, 3, 4].map((qNum) => {
+    const quartal = `${selectedYear}-Q${qNum}`;
+    let einnahmen = 0;
+    let ausgaben = 0;
+    let anzahlBuchungen = 0;
+    for (const e of yearEntries) {
+      if (e.quartal !== quartal) continue;
+      anzahlBuchungen++;
+      if (e.typ === 'einnahme') einnahmen += e.betrag;
+      else ausgaben += e.betrag;
+    }
+    return {
+      quartal,
+      einnahmen: roundCurrency(einnahmen),
+      ausgaben: roundCurrency(ausgaben),
+      ueberschuss: roundCurrency(einnahmen - ausgaben),
+      anzahlBuchungen,
+    };
+  });
+
+  const filteredEntries = selectedQuarter
+    ? yearEntries.filter((e) => e.quartal === selectedQuarter)
+    : yearEntries;
+
+  let einnahmenSumme = 0;
+  let ausgabenSumme = 0;
+  let einnahmenCount = 0;
+  let ausgabenCount = 0;
+
+  for (const e of filteredEntries) {
+    if (e.typ === 'einnahme') {
+      einnahmenSumme += e.betrag;
+      einnahmenCount++;
+    } else {
+      ausgabenSumme += e.betrag;
+      ausgabenCount++;
+    }
+  }
+
+  const ordersWithUnpaidBalance = db.auftraege
+    .filter(
+      (o) =>
+        o.status !== 'storniert' &&
+        typeof o.auftragspreis === 'number' &&
+        o.auftragspreis > 0
+    )
+    .map((order) => {
+      const paidTotal = getOrderPaidTotal(order);
+      const openAmount = roundCurrency((order.auftragspreis ?? 0) - paidTotal);
+      return { order, paidTotal, openAmount };
+    })
+    .filter((item) => item.openAmount > 0.01)
+    .sort((a, b) =>
+      compareQuarters(a.order.geplantesQuartal, b.order.geplantesQuartal)
+    );
+
+  return {
+    selectedYear,
+    selectedQuarter,
+    availableYears,
+    allEntriesCount: allEntries.length,
+    entries: filteredEntries,
+    einnahmenSumme: roundCurrency(einnahmenSumme),
+    ausgabenSumme: roundCurrency(ausgabenSumme),
+    ueberschuss: roundCurrency(einnahmenSumme - ausgabenSumme),
+    einnahmenCount,
+    ausgabenCount,
+    quarterlySummary,
+    ordersWithUnpaidBalance,
+  };
+}
+
+export interface CountryRevenueSummary {
+  code: string;
+  name: string;
+  isEu: boolean;
+  limitEur: number;
+  istUmsatz: number;
+  geplanterRestUmsatz: number;
+  prognoseUmsatz: number;
+  restBisGrenzeIst: number;
+  restBisGrenzePrognose: number;
+  auslastungIstProzent: number;
+  auslastungPrognoseProzent: number;
+  status: 'ok' | 'warnung' | 'ueberschritten';
+  orderCountInYear: number;
+}
+
+export interface CountryRevenueOverview {
+  year: number;
+  countries: CountryRevenueSummary[];
+  euIstUmsatz: number;
+  euPrognoseUmsatz: number;
+  euTotalLimitEur: number;
+  activeEuCountriesCount: number;
+}
+
+export function calculateCountryRevenueOverview(
+  db: WorkshopDatabase,
+  year = new Date().getFullYear()
+): CountryRevenueOverview {
+  const countryCodes = new Set<string>([DEFAULT_COUNTRY_CODE]);
+  for (const o of db.auftraege) {
+    countryCodes.add(normalizeCountryCode(o.land));
+  }
+  for (const b of db.belege ?? []) {
+    if (b.typ === 'einnahme') {
+      countryCodes.add(normalizeCountryCode(b.land));
+    }
+  }
+  for (const code of Object.keys(db.settings.kleinunternehmerLimits ?? {})) {
+    countryCodes.add(normalizeCountryCode(code));
+  }
+
+  const istByCountry = new Map<string, number>();
+  const plannedRestByCountry = new Map<string, number>();
+  const orderCountByCountry = new Map<string, number>();
+
+  for (const order of db.auftraege) {
+    const code = normalizeCountryCode(order.land);
+    for (const z of order.zahlungen ?? []) {
+      if (getDateCalendarYear(z.datum) === year && z.betrag > 0) {
+        istByCountry.set(code, (istByCountry.get(code) ?? 0) + z.betrag);
+      }
+    }
+
+    if (
+      order.status !== 'storniert' &&
+      parseQuarter(order.geplantesQuartal).year === year
+    ) {
+      orderCountByCountry.set(code, (orderCountByCountry.get(code) ?? 0) + 1);
+      if (typeof order.auftragspreis === 'number' && order.auftragspreis > 0) {
+        const paidTotal = getOrderPaidTotal(order);
+        const openAmount = Math.max(0, order.auftragspreis - paidTotal);
+        if (openAmount > 0) {
+          plannedRestByCountry.set(
+            code,
+            (plannedRestByCountry.get(code) ?? 0) + openAmount
+          );
+        }
+      }
+    }
+  }
+
+  for (const b of db.belege ?? []) {
+    if (b.typ === 'einnahme' && getDateCalendarYear(b.datum) === year && b.betrag > 0) {
+      const code = normalizeCountryCode(b.land);
+      istByCountry.set(code, (istByCountry.get(code) ?? 0) + b.betrag);
+    }
+  }
+
+  const countries: CountryRevenueSummary[] = Array.from(countryCodes)
+    .map((code) => {
+      const cfg = getCountryConfig(code);
+      const limitEur = getCountryLimitEur(
+        code,
+        db.settings.kleinunternehmerLimits
+      );
+      const istUmsatz = roundCurrency(istByCountry.get(code) ?? 0);
+      const geplanterRestUmsatz = roundCurrency(
+        plannedRestByCountry.get(code) ?? 0
+      );
+      const prognoseUmsatz = roundCurrency(istUmsatz + geplanterRestUmsatz);
+      const restBisGrenzeIst = roundCurrency(limitEur - istUmsatz);
+      const restBisGrenzePrognose = roundCurrency(limitEur - prognoseUmsatz);
+      const auslastungIstProzent =
+        limitEur > 0 ? Math.round((istUmsatz / limitEur) * 1000) / 10 : 0;
+      const auslastungPrognoseProzent =
+        limitEur > 0 ? Math.round((prognoseUmsatz / limitEur) * 1000) / 10 : 0;
+
+      const status: CountryRevenueSummary['status'] =
+        istUmsatz > limitEur || prognoseUmsatz > limitEur
+          ? 'ueberschritten'
+          : auslastungPrognoseProzent >= 85 || auslastungIstProzent >= 85
+          ? 'warnung'
+          : 'ok';
+
+      return {
+        code,
+        name: cfg.name,
+        isEu: cfg.isEu,
+        limitEur,
+        istUmsatz,
+        geplanterRestUmsatz,
+        prognoseUmsatz,
+        restBisGrenzeIst,
+        restBisGrenzePrognose,
+        auslastungIstProzent,
+        auslastungPrognoseProzent,
+        status,
+        orderCountInYear: orderCountByCountry.get(code) ?? 0,
+      };
+    })
+    .sort((a, b) => {
+      if (a.code === DEFAULT_COUNTRY_CODE) return -1;
+      if (b.code === DEFAULT_COUNTRY_CODE) return 1;
+      if (b.prognoseUmsatz !== a.prognoseUmsatz) {
+        return b.prognoseUmsatz - a.prognoseUmsatz;
+      }
+      return a.name.localeCompare(b.name, 'de');
+    });
+
+  let euIstUmsatz = 0;
+  let euPrognoseUmsatz = 0;
+  let activeEuCountriesCount = 0;
+  for (const c of countries) {
+    if (!c.isEu) continue;
+    euIstUmsatz += c.istUmsatz;
+    euPrognoseUmsatz += c.prognoseUmsatz;
+    if (c.istUmsatz > 0 || c.geplanterRestUmsatz > 0 || c.orderCountInYear > 0) {
+      activeEuCountriesCount++;
+    }
+  }
+
+  return {
+    year,
+    countries,
+    euIstUmsatz: roundCurrency(euIstUmsatz),
+    euPrognoseUmsatz: roundCurrency(euPrognoseUmsatz),
+    euTotalLimitEur: EU_TOTAL_CROSS_BORDER_LIMIT_EUR,
+    activeEuCountriesCount,
   };
 }
